@@ -54,6 +54,16 @@ def _jsonable(o):
     raise TypeError(type(o))
 
 
+def reconstruction_check(rec):
+    """A frequency agreement verdict requires matching vibrational mode counts."""
+    if not rec:
+        return None, "No printed frequencies to compare with"
+    if rec["n_computed"] != rec["n_printed"]:
+        return False, f"Frequency count differs (PEDRO {rec['n_computed']}, input {rec['n_printed']})"
+    difference = rec["max_abs_cm1"]
+    return difference < 0.5, f"Max |PEDRO − printed| frequency = {difference:.4f} cm⁻¹ over {rec['n_printed']} modes"
+
+
 def environment_identity_check(checks):
     """Display the case-specific check without treating projected F as an exact identity."""
     if "identity_F_max_dev_pp" in checks:
@@ -71,8 +81,9 @@ def _partition_columns(res):
     """Non-internal TED totals; rigid motion of S belongs to S, not to E."""
     ni = res.basis.n_internal
     if res.basis.case in ("Fprime", "P"):
-        return {"subsystem_rigid_body_total": res.ted[:, ni:ni + 6].sum(1),
-                "environment_total": res.ted[:, ni + 6:].sum(1)}
+        env_start = res.basis.environment_start
+        return {"subsystem_rigid_body_total": res.ted[:, ni:env_start].sum(1),
+                "environment_total": res.ted[:, env_start:].sum(1)}
     if res.basis.case == "F":
         return {"environment_total": res.ted[:, ni:].sum(1)}
     return {}
@@ -92,6 +103,8 @@ def manifest(res):
         "input": res.job.summary(), "options": res.options.to_dict(), "checks": res.checks,
         "coordinates": res.coord_report, "basis": {"case": res.basis.case, "n_coordinates": len(res.basis.labels),
                                                    "n_internal": res.basis.n_internal,
+                                                   "n_rigid": res.basis.n_rigid,
+                                                   **res.basis.info,
                                                    "subsystem_atoms_1based": (res.basis.subsystem + 1).tolist()},
         "timings_s": res.timings, "validation": res.validation,
         "installation": installation,
@@ -106,8 +119,8 @@ def manifest(res):
                                   if res.basis.case == "F" else
                                   "TED of mobile environment Cartesians, excluding subsystem rigid motion")
                                   if res.basis.case != "isolated" else None,
-            "subsystem_rigid_body_total": ("TED of the subsystem's three translations and three rotations"
-                                           if res.basis.case in ("Fprime", "P") else None),
+            "subsystem_rigid_body_total": ("TED of the subsystem's translations and available rotations"
+                                           if res.basis.n_rigid else None),
         },
     }
 
@@ -139,7 +152,8 @@ def write_all(res, out_dir=None):
                         labels=np.array(labels), groups=np.array(res.basis.groups), cluster_id=res.cluster_id)
     (out / "coordinates.json").write_text(json.dumps(co.export_json(res.basis.internal, res.job.elements), indent=1,
                                                      ensure_ascii=False), encoding="utf-8")
-    co.export_dd2(res.basis.internal, res.job.elements, res.job.xyz_bohr, out / "coordinates.dd2")
+    if co.can_export_dd2(res.basis.internal):
+        co.export_dd2(res.basis.internal, res.job.elements, res.job.xyz_bohr, out / "coordinates.dd2")
     write_anharmonic(res, out)
     (out / "manifest.json").write_text(json.dumps(manifest(res), indent=1, default=_jsonable, ensure_ascii=False),
                                        encoding="utf-8")
@@ -253,11 +267,16 @@ def summary_text(res):
          f"Masses      {j.mass_source}",
          f"Basis       case {c['case']}: {res.basis.n_internal} internal coordinates of {len(res.basis.subsystem)} "
          f"subsystem atoms ({c['subsystem_choice']}); {len(res.basis.labels)} coordinates in total",
-         f"Modes       {m.n} ({c['n_imaginary']} imaginary)"]
+         f"Modes       {m.n} ({c['n_imaginary']} imaginary); {m.n_rigid} rigid motions projected out"]
+    if res.coord_report.get("veda_dd2_export"):
+        L.append(f"Coordinates {res.coord_report['veda_dd2_export']}")
+    omitted = res.basis.info.get("omitted_environment_cartesians")
+    if omitted:
+        L.append(f"Coordinates Dependent projected environment Cartesians omitted ({', '.join(omitted)})")
     for f in c.get("fragments") or []:
         L.append(f"Fragment    {f['n']:4d} atoms  {f['formula']:<14s} {f['tag']:<8s} atoms {f['ranges']}")
     if c.get("reconstruction"):
-        L.append(f"Check       max |PEDRO - printed| frequency = {c['reconstruction']['max_abs_cm1']:.4f} cm-1")
+        L.append(f"Check       {reconstruction_check(c['reconstruction'])[1]}")
     L.append(f"Check       TED closure (max |row sum - 100|) = {c['ted_closure_max_pp']:.1e} pp; cond(L) = {c['condition_L']:.3g}")
     identity = environment_identity_check(c)
     if identity:
@@ -349,12 +368,16 @@ def html_report(res):
         rows.append(f"<tr{cls}><td>{k + 1}</td><td>{res.modes.freqs[k]:.2f}</td><td>{res.scaled[k]:.2f}</td>"
                     f"<td>{'' if ir is None else f'{ir[k]:.1f}'}</td><td>{res.subsystem_ted[k]:.0f}</td>"
                     f"<td>{res.subsystem_amplitude[k]:.0f}</td><td>{esc(res.descriptions[k])}</td></tr>")
-    rec = c.get("reconstruction") or {}
     val = res.validation or {}
-    checks = [("Frequencies reproduce the printed values", f"max difference {rec['max_abs_cm1']:.4f} cm⁻¹" if rec else "no printed frequencies"),
+    checks = [("Frequency comparison", reconstruction_check(c.get("reconstruction"))[1]),
               ("Imaginary modes (kept, flagged)", str(c["n_imaginary"])),
               ("TED closure", f"{c['ted_closure_max_pp']:.1e} percentage points"),
               ("Condition number of L", f"{c['condition_L']:.3g}")]
+    if res.coord_report.get("veda_dd2_export"):
+        checks.append(("Coordinate export", res.coord_report["veda_dd2_export"]))
+    omitted = res.basis.info.get("omitted_environment_cartesians")
+    if omitted:
+        checks.append(("Dependent projected environment Cartesians omitted", ", ".join(omitted)))
     identity = environment_identity_check(c)
     if identity:
         checks.append(identity)

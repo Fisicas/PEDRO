@@ -1,7 +1,7 @@
 """Harmonic normal-mode analysis of a Cartesian Hessian.
 
-full (default)   mass-weight, project out the 6 (5 if linear) rigid-body motions, diagonalize: 3N-6 modes
-unprojected      mass-weight and diagonalize without projection: 3N modes (6 near zero)
+full (default)   mass-weight, project out the rigid-body motion rank r, diagonalize: 3N-r modes
+unprojected      mass-weight and diagonalize without projection: 3N modes
 partial          only the atoms in `mobile` move; all other atoms are infinitely heavy. The H_MM block is
                  mass-weighted and diagonalized without projection: 3N_M modes (partial-Hessian analysis)
 See docs/theory.md, sections 1 and 8.
@@ -91,14 +91,17 @@ def analyze(hessian, masses, xyz, dipole_derivatives=None, *, method="full", mob
 
 
 def compare_printed(freqs, printed, window=None):
-    """Max |computed - printed| over modes in ascending order (all modes and optionally a window, cm^-1)."""
+    """Compare frequencies in ascending order when both mode counts agree (cm^-1)."""
     if printed is None or len(printed) == 0:
         return None
     a, b = np.sort(freqs), np.sort(np.asarray(printed, float))
-    n = min(a.size, b.size)
-    out = {"n_computed": int(a.size), "n_printed": int(b.size), "max_abs_cm1": float(np.max(np.abs(a[:n] - b[:n])))}
+    out = {"n_computed": int(a.size), "n_printed": int(b.size), "max_abs_cm1": None}
+    if a.size != b.size:
+        return out
+    difference = np.abs(a - b)
+    out["max_abs_cm1"] = float(np.max(difference))
     if window is not None:
-        sel = (b[:n] >= window[0]) & (b[:n] <= window[1])
+        sel = (b >= window[0]) & (b <= window[1])
         out["window_cm1"] = list(window)
-        out["max_abs_window_cm1"] = float(np.max(np.abs(a[:n][sel] - b[:n][sel]))) if sel.any() else None
+        out["max_abs_window_cm1"] = float(np.max(difference[sel])) if sel.any() else None
     return out

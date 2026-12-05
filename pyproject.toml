@@ -45,4 +45,4 @@ where = ["src"]
 testpaths = ["tests"]
 
 [tool.setuptools.package-data]
-pedro = ["gui/assets/*.svg"]
+pedro = ["gui/assets/*.svg", "gui/assets/*.ico"]

@@ -129,10 +129,9 @@ def map_molecule(src_elements, src_xyz_bohr, tgt_elements, tgt_xyz_bohr, tgt_ato
             "truncated": count >= MAX_ISOMORPHISMS}
 
 
-def transfer(coords, mapping):
+def transfer(coords, mapping, source_elements=None, target_elements=None):
     """Renumber a coordinate set with mapping[source atom] = target atom."""
-    return [co.Coordinate(c.label, c.kind, [(co.Primitive(p.kind, tuple(int(mapping[a]) for a in p.atoms)), w)
-                                            for p, w in c.components], c.rule, c.id) for c in coords]
+    return [co.remap_coordinate(c, mapping, source_elements, target_elements) for c in coords]
 
 
 def value_differences(src_coords, src_xyz, tgt_coords, tgt_xyz):
@@ -140,6 +139,13 @@ def value_differences(src_coords, src_xyz, tgt_coords, tgt_xyz):
     out = {"stretch_angstrom": 0.0, "bend_degrees": 0.0, "torsion_or_oop_degrees": 0.0}
     for cs, ct in zip(src_coords, tgt_coords):
         for (ps, _), (pt, _) in zip(cs.components, ct.components):
+            if ps.kind in co.LINEAR_BENDS:
+                # Compare the geometric angle, since each structure defines its own transverse axes.
+                a = co.value(co.Primitive("bend", ps.atoms), src_xyz)
+                b = co.value(co.Primitive("bend", pt.atoms), tgt_xyz)
+                out["linear_bend_angle_degrees"] = max(out.get("linear_bend_angle_degrees", 0.0),
+                                                       abs(float(np.degrees(a - b))))
+                continue
             a, b = co.value(ps, src_xyz), co.value(pt, tgt_xyz)
             if not np.isfinite(b):
                 raise MappingError(f"coordinate {ct.label} is undefined at the target geometry")

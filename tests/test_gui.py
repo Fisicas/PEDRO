@@ -11,12 +11,16 @@ import pytest
 
 @pytest.mark.skipif(importlib.util.find_spec("PySide6") is None or importlib.util.find_spec("matplotlib") is None,
                     reason="GUI extras not installed")
-def test_installed_gui_embedded_partition_summary(tmp_path):
+@pytest.mark.parametrize("input_path,case,n_modes,extra_args", [
+    ("examples/acetone_2h2o_b3lyp_orca.hess", "P", 30, ["--check-mode-sorting"]),
+    ("tests/data/linear/co2.hess", "auto", 4, ["--check-spectrum-view"]),
+], ids=["embedded-partition", "linear-co2"])
+def test_installed_gui_analysis(tmp_path, input_path, case, n_modes, extra_args):
     root = Path(__file__).resolve().parents[1]
     env = dict(os.environ, QT_QPA_PLATFORM="offscreen")
     process = subprocess.run([sys.executable, "-X", "utf8", str(root / "scripts" / "smoke_gui.py"),
-                              "--input", str(root / "examples" / "acetone_2h2o_b3lyp_orca.hess"),
-                              "--case", "P", "--expected-modes", "30", "--outdir", str(tmp_path / "gui")],
+                              "--input", str(root / input_path), "--case", case,
+                              "--expected-modes", str(n_modes), "--outdir", str(tmp_path / "gui"), *extra_args],
                              cwd=tmp_path, env=env, capture_output=True, text=True, encoding="utf-8", timeout=150)
     assert process.returncode == 0, process.stdout + process.stderr
     assert '"status": "passed"' in process.stdout

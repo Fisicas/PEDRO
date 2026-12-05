@@ -53,5 +53,5 @@ Follow the [archiving procedure](archiving.md) for the software and the separate
 - Set the GitHub social preview and visually check adaptive branding in dark mode if not already configured.
 - Finish the full-text comparison with mode tracking, NOMODECO, GAR2PED and MOLVIB before claiming novelty.
 - Demonstrate scientifically useful assignments in a realistically coupled application and select a paper venue.
-- Reduced-dimensional GVPT2, hot-band/ladder positions, linear-bend coordinates and a Windows executable are future
+- Reduced-dimensional GVPT2, hot-band/ladder positions and a Windows executable are future
   features, not prerequisites for this harmonic beta. Current limitations remain documented.

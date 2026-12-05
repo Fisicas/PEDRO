@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+- Analyze linear molecules natively with two transverse bends at near-linear bond angles. Keep the number of
+  independent modes consistent with the rigid-body rank, and save linear-bend coordinate sets in PEDRO JSON.
+  Regression Hessians cover CO₂, HCN, and acetylene.
+- Sort the Modes table by any column and open the correct mode from a sorted row or a spectrum peak.
+- Pan and zoom the Spectrum view, rescale the visible region, and export the view with optional signed TED labels.
+  The adjustable label cutoff keeps the full stick spectrum visible.
+- Filter harmonic resonance candidates and overtone estimates. GVPT2 jobs show the anharmonic intensity,
+  state type, and verdict filters.
+- Use PEDRO's own Windows taskbar identity and package the multi-resolution PEDRO icon.
+
 ## 0.2.0b1 (14 November 2026): harmonic ONIOM public beta
 
 - First public-beta scope: harmonic assignments for molecules embedded in large ONIOM/QM/MM models. F remains

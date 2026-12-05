@@ -9,6 +9,7 @@ from pathlib import Path
 import numpy as np
 
 from ..constants import ANG_TO_BOHR, SYMBOLS
+from ..harmonic import rigid_basis
 from ..job import Job
 from .common import ReadError, sha256
 
@@ -76,9 +77,10 @@ def load_fmv(path) -> Job:
     if len(vals) != (3 * n) ** 2:
         raise ReadError(f"{path}: {len(vals)} force constants for {n} atoms (expected {(3 * n) ** 2})")
     H = np.array(vals).reshape(3 * n, 3 * n) / FMV_MDYN_PER_ANG_PER_AU
+    n_vibrations = 3 * n - rigid_basis(xyz, mass).shape[1]
     job = Job(source=path, sha256=sha256(path), kind="veda_fmv", elements=[SYMBOLS[z - 1] for z in Z], masses=mass,
               mass_source="file (masses as VEDA wrote them)", xyz_bohr=xyz, hessian=(H + H.T) / 2, program="VEDA .fmv",
-              printed_freqs=np.sort(np.array(freqs)) if len(freqs) == 3 * n - 6 else None, termination="normal")
+              printed_freqs=np.sort(np.array(freqs)) if len(freqs) == n_vibrations else None, termination="normal")
     return job
 
 

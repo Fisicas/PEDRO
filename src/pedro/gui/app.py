@@ -22,7 +22,9 @@ from matplotlib.figure import Figure  # noqa: E402
 from .. import __version__  # noqa: E402
 from ..io import SUPPORTED  # noqa: E402
 from ..pipeline import Options, analyze  # noqa: E402
-from ..report import environment_identity_check  # noqa: E402
+from ..report import environment_identity_check, reconstruction_check  # noqa: E402
+from .spectrum import SpectrumView  # noqa: E402
+from .windows_identity import app_icon, set_process_identity  # noqa: E402
 
 ACCENT = "#0f6e74"
 ASSETS = Path(__file__).resolve().parent / "assets"
@@ -110,14 +112,18 @@ class Plot(FigureCanvasQTAgg):
 
 class ModeModel(QtCore.QAbstractTableModel):
     HEAD = ["#", "cm⁻¹", "scaled", "IR", "S-TED %", "S-amp %", "Description (TED %)"]
+    FORMATS = ("d", ".2f", ".2f", ".1f", ".0f", ".0f", "s")
+    SORT_ROLE = Qt.UserRole + 1
 
     def __init__(self):
         super().__init__()
-        self.res, self.rows = None, []
+        self.rows, self.columns = [], ()
 
     def set(self, res, rows):
         self.beginResetModel()
-        self.res, self.rows = res, list(rows)
+        self.rows = list(rows)
+        self.columns = (range(1, res.modes.n + 1), res.modes.freqs, res.scaled, res.modes.ir_km_mol,
+                        res.subsystem_ted, res.subsystem_amplitude, res.descriptions)
         self.endResetModel()
 
     def rowCount(self, parent=QtCore.QModelIndex()):
@@ -127,17 +133,26 @@ class ModeModel(QtCore.QAbstractTableModel):
         return len(self.HEAD)
 
     def headerData(self, s, o, role=Qt.DisplayRole):
-        if role == Qt.DisplayRole and o == Qt.Horizontal:
-            return self.HEAD[s]
+        if o == Qt.Horizontal and 0 <= s < len(self.HEAD):
+            if role == Qt.DisplayRole:
+                return self.HEAD[s]
+            if role == Qt.InitialSortOrderRole:
+                return Qt.DescendingOrder
 
     def data(self, idx, role=Qt.DisplayRole):
+        if not idx.isValid():
+            return None
         k = self.rows[idx.row()]
-        r, c = self.res, idx.column()
-        if role == Qt.DisplayRole:
-            ir = r.modes.ir_km_mol
-            return [str(k + 1), f"{r.modes.freqs[k]:.2f}", f"{r.scaled[k]:.2f}", "" if ir is None else f"{ir[k]:.1f}",
-                    f"{r.subsystem_ted[k]:.0f}", f"{r.subsystem_amplitude[k]:.0f}", r.descriptions[k]][c]
-        if role == Qt.ForegroundRole and r.modes.freqs[k] < 0:
+        c = idx.column()
+        if role in (Qt.DisplayRole, self.SORT_ROLE):
+            column = self.columns[c]
+            if column is None:
+                return "" if role == Qt.DisplayRole else None
+            value = column[k]
+            if role == Qt.DisplayRole:
+                return format(value, self.FORMATS[c])
+            return value.item() if isinstance(value, np.generic) else value
+        if role == Qt.ForegroundRole and self.columns[1][k] < 0:
             return QtGui.QColor("#a33")
         if role == Qt.TextAlignmentRole and c < 6:
             return int(Qt.AlignRight | Qt.AlignVCenter)
@@ -148,9 +163,7 @@ class Main(QtWidgets.QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle(f"PEDRO {__version__} — energy distributions from Hessians")
-        icon = ASSETS / "logo.svg"
-        if icon.exists():
-            self.setWindowIcon(QtGui.QIcon(str(icon)))
+        self.setWindowIcon(app_icon())
         self.resize(1280, 820)
         self.res = None
         self.out = None
@@ -184,8 +197,8 @@ class Main(QtWidgets.QMainWindow):
         self.summary.setHtml(self._welcome())
         self.tabs.addTab(self.summary, "Summary")
         self.tabs.addTab(self._modes_tab(), "Modes")
-        self.spec = Plot(4.2)
-        self.spec.mpl_connect("pick_event", self._picked)
+        self.spec = SpectrumView()
+        self.spec.modePicked.connect(self._picked)
         self.tabs.addTab(self.spec, "Spectrum")
         self.tabs.addTab(self._anh_tab(), "Resonances && overtones")
 
@@ -262,14 +275,20 @@ class Main(QtWidgets.QMainWindow):
         v.addLayout(bar)
         split = QtWidgets.QSplitter(Qt.Vertical)
         self.model = ModeModel()
+        self.sorted_modes = QtCore.QSortFilterProxyModel(self)
+        self.sorted_modes.setSourceModel(self.model)
+        self.sorted_modes.setSortRole(ModeModel.SORT_ROLE)
+        self.sorted_modes.setSortCaseSensitivity(Qt.CaseInsensitive)
         self.table = QtWidgets.QTableView()
-        self.table.setModel(self.model)
+        self.table.setModel(self.sorted_modes)
         self.table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
         self.table.setSelectionMode(QtWidgets.QAbstractItemView.SingleSelection)
         self.table.horizontalHeader().setStretchLastSection(True)
+        self.table.horizontalHeader().setSortIndicator(2, Qt.DescendingOrder)
+        self.table.setSortingEnabled(True)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
-        self.table.selectionModel().currentRowChanged.connect(lambda cur, _: self._show_mode(cur.row()))
+        self.table.selectionModel().currentRowChanged.connect(self._show_mode)
         split.addWidget(self.table)
         self.detail = Plot(3.2)
         split.addWidget(self.detail)
@@ -283,7 +302,9 @@ class Main(QtWidgets.QMainWindow):
         self.anh_info = QtWidgets.QLabel("Run an analysis to see overtones, combination bands and resonances.")
         self.anh_info.setWordWrap(True)
         v.addWidget(self.anh_info)
-        bar = QtWidgets.QHBoxLayout()
+        self.anh_controls = QtWidgets.QWidget()
+        bar = QtWidgets.QHBoxLayout(self.anh_controls)
+        bar.setContentsMargins(0, 0, 0, 0)
         self.anh_strong = QtWidgets.QCheckBox("Only fundamentals and bands with I(anh) ≥ 1 km/mol", checked=True)
         self.anh_strong.toggled.connect(self._fill_anh)
         self.anh_kind = QtWidgets.QComboBox()
@@ -295,7 +316,29 @@ class Main(QtWidgets.QMainWindow):
         for x in (self.anh_strong, self.anh_kind, self.anh_verdict):
             bar.addWidget(x)
         bar.addStretch()
-        v.addLayout(bar)
+        self.anh_controls.hide()
+        v.addWidget(self.anh_controls)
+
+        self.harmonic_controls = QtWidgets.QWidget()
+        bar = QtWidgets.QHBoxLayout(self.harmonic_controls)
+        bar.setContentsMargins(0, 0, 0, 0)
+        self.harmonic_view = QtWidgets.QComboBox()
+        for label, kind in (("All resonance candidates", "all"), ("Overtone partners", "overtone"),
+                            ("Combination partners", "combination"), ("Harmonic overtone estimates", "estimates")):
+            self.harmonic_view.addItem(label, kind)
+        self.harmonic_view.setAccessibleName("Harmonic results to display")
+        self.harmonic_view.currentIndexChanged.connect(self._fill_anh)
+        self.harmonic_delta = QtWidgets.QDoubleSpinBox(minimum=0.0, maximum=0.0, decimals=2, singleStep=0.5,
+                                                     prefix="Unscaled |Δ| ≤ ", suffix=" cm⁻¹")
+        self.harmonic_delta.setAccessibleName("Maximum absolute harmonic detuning in inverse centimeters")
+        self.harmonic_delta.setToolTip("Narrow the displayed candidates within the limit used for this analysis.")
+        self.harmonic_delta.valueChanged.connect(self._fill_anh)
+        bar.addWidget(self.harmonic_view)
+        bar.addWidget(self.harmonic_delta)
+        bar.addStretch()
+        self.harmonic_controls.hide()
+        v.addWidget(self.harmonic_controls)
+
         self.anh_table = QtWidgets.QTableWidget()
         self.anh_table.setEditTriggers(QtWidgets.QAbstractItemView.NoEditTriggers)
         self.anh_table.setSelectionBehavior(QtWidgets.QAbstractItemView.SelectRows)
@@ -312,15 +355,16 @@ class Main(QtWidgets.QMainWindow):
         a, sc = r.anharmonic or {}, r.resonance_screen
         t = self.anh_table
         t.clearContents()
+        has_states = bool(a.get("states"))
+        self.anh_controls.setVisible(has_states)
+        self.harmonic_controls.setVisible(bool(sc) and not has_states)
         col = {"clean": "#1d7a3a", "warning": "#a86b00", "failed": "#a33"}
-        if a.get("states"):
+        if has_states:
             self.anh_info.setText(
                 f"<b>GVPT2</b> ({a.get('pt2_model')}): {a['counts']['fundamental']} fundamentals, "
                 f"{a['counts']['overtone']} overtones, {a['counts']['combination']} combination bands · verdicts "
                 f"{a['verdicts']} · symmetry gauge: {a['symmetry'].get('group') or a['symmetry'].get('status')}.<br>"
                 f"<span style='color:#5b6675'>{a['caveat']}</span>")
-            for x in (self.anh_strong, self.anh_kind, self.anh_verdict):
-                x.setEnabled(True)
             rows = [s for s in a["states"]
                     if (not self.anh_strong.isChecked() or s["kind"] == "fundamental" or (s["i_anharm_km_mol"] or 0) >= 1)
                     and self.anh_kind.currentText() in ("all kinds", s["kind"])
@@ -341,31 +385,55 @@ class Main(QtWidgets.QMainWindow):
                         it.setForeground(QtGui.QColor(col[s["verdict"]]))
                     t.setItem(i, j, it)
         elif sc:
-            self.anh_info.setText(
-                f"<b>No GVPT2 data</b> ({a.get('reason')}). Harmonic screen: {sc['n_candidates']} Fermi-resonance "
-                f"candidates for {sc['n_fundamentals_screened']} IR-active fundamentals of {sc['n_modes_screened']} subsystem modes (|ω<sub>k</sub> − ω<sub>i</sub> − ω<sub>j</sub>| ≤ "
-                f"{sc['delta_cm1']:g} cm⁻¹; scaled frequencies shown).<br><span style='color:#5b6675'>{sc['caveat']}</span>")
-            for x in (self.anh_strong, self.anh_kind, self.anh_verdict):
-                x.setEnabled(False)
-            sf = r.options.scale
-            head = ["Fundamental", "scaled cm⁻¹", "IR", "Partner", "scaled cm⁻¹", "Δ (cm⁻¹)",
-                    "Fundamental character", "Partner character"]
-            t.setColumnCount(len(head))
-            t.setHorizontalHeaderLabels(head)
-            t.setRowCount(len(sc["candidates"]))
-            for i, c in enumerate(sc["candidates"]):
-                vals = [f"ν{c['fundamental']}", f"{c['omega_k_cm1'] * sf:.1f}",
-                        "" if c["ir_k_km_mol"] is None else f"{c['ir_k_km_mol']:.1f}", c["partner"],
-                        f"{c['partner_harmonic_cm1'] * sf:.1f}", f"{c['delta_cm1']:+.1f}",
-                        c["fundamental_character"], c["partner_character"]]
-                for j, val in enumerate(vals):
-                    t.setItem(i, j, QtWidgets.QTableWidgetItem(val))
+            self._fill_harmonic_screen(sc, r.options.scale, a.get("reason"))
         else:
             self.anh_info.setText(f"Resonance/overtone layer: {a.get('status')} ({a.get('reason')}).")
             t.setRowCount(0)
         t.resizeColumnsToContents()
         for j in range(t.columnCount()):
             t.setColumnWidth(j, min(t.columnWidth(j), 420))
+
+    def _fill_harmonic_screen(self, screen, scale, gvpt2_reason):
+        limit = screen["delta_cm1"]
+        if self.harmonic_delta.maximum() != round(limit, self.harmonic_delta.decimals()):
+            with QtCore.QSignalBlocker(self.harmonic_delta):
+                self.harmonic_delta.setMaximum(limit)
+                self.harmonic_delta.setValue(limit)
+
+        view = self.harmonic_view.currentData()
+        show_overtone_estimates = view == "estimates"
+        self.harmonic_delta.setVisible(not show_overtone_estimates)
+        if show_overtone_estimates:
+            head = ["Parent mode", "Parent scaled cm⁻¹", "Overtone scaled cm⁻¹", "Parent character"]
+            rows = [[f"ν{o['mode']}", f"{o['omega_cm1'] * scale:.1f}", f"{o['scaled_2omega_cm1']:.1f}", o["parent"]]
+                    for o in reversed(screen["overtones"])]
+            showing = f"{len(rows)} harmonic overtone estimates (2 × the parent frequency)."
+        else:
+            head = ["Fundamental", "Fundamental scaled cm⁻¹", "Fundamental IR (km/mol)", "Partner",
+                    "Partner scaled cm⁻¹", "Unscaled Δ (cm⁻¹)", "Fundamental character", "Partner character"]
+            # Apply only a narrower display filter. The existing screen defines the largest available tolerance.
+            value = self.harmonic_delta.value()
+            tolerance = limit if value == self.harmonic_delta.maximum() else value
+            rows = [[f"ν{c['fundamental']}", f"{c['omega_k_cm1'] * scale:.1f}",
+                     "" if c["ir_k_km_mol"] is None else f"{c['ir_k_km_mol']:.1f}", c["partner"],
+                     f"{c['partner_harmonic_cm1'] * scale:.1f}", f"{c['delta_cm1']:+.2f}",
+                     c["fundamental_character"], c["partner_character"]]
+                    for c in screen["candidates"]
+                    if view in ("all", c["partner_kind"]) and abs(c["delta_cm1"]) <= tolerance]
+            showing = (f"{len(rows)} of {screen['n_candidates']} resonance candidates shown. "
+                       f"The screen compared {screen['n_fundamentals_screened']} fundamentals with harmonic partners "
+                       f"within {limit:g} cm⁻¹ (unscaled).")
+
+        self.anh_info.setText(f"<b>Harmonic estimates</b> · {showing}<br>"
+                              "Candidates reflect harmonic near-coincidences. Use a compatible Gaussian GVPT2 log "
+                              "for calculated anharmonic intensities, shifts and couplings. "
+                              f"<span style='color:#5b6675'>{gvpt2_reason or ''}</span>")
+        self.anh_table.setColumnCount(len(head))
+        self.anh_table.setHorizontalHeaderLabels(head)
+        self.anh_table.setRowCount(len(rows))
+        for i, row in enumerate(rows):
+            for j, value in enumerate(row):
+                self.anh_table.setItem(i, j, QtWidgets.QTableWidgetItem(value))
 
     def _welcome(self):
         return f"""<h2 style='color:{ACCENT}'>PEDRO {__version__}</h2>
@@ -440,7 +508,7 @@ class Main(QtWidgets.QMainWindow):
         self.only_s.setChecked(res.basis.case != "isolated")
         self.summary.setHtml(self._summary_html(res, out))
         self._fill_modes()
-        self._draw_spectrum()
+        self.spec.set_result(res, out)
         self._fill_anh()
         self.tabs.setCurrentIndex(0)
 
@@ -452,13 +520,7 @@ class Main(QtWidgets.QMainWindow):
 
     def _summary_html(self, res, out):
         j, c = res.job, res.checks
-        rec = c.get("reconstruction")
-        items = []
-        if rec:
-            items.append(self._badge(rec["max_abs_cm1"] < 0.5, f"Frequencies reproduce the printed values "
-                                     f"(max difference {rec['max_abs_cm1']:.4f} cm⁻¹ over {rec['n_printed']} modes)"))
-        else:
-            items.append(self._badge(None, "No printed frequencies to compare with"))
+        items = [self._badge(*reconstruction_check(c.get("reconstruction")))]
         items.append(self._badge(c["n_imaginary"] == 0, f"{c['n_imaginary']} imaginary mode(s) — kept and flagged"))
         st = c.get("stationarity")
         if st:
@@ -474,6 +536,11 @@ class Main(QtWidgets.QMainWindow):
             ok = c["identity_max_dev_pp"] < 1e-6 if exact else None
             items.append(self._badge(ok, f"{identity[0]}: {identity[1]}"))
         items.append(self._badge(c["condition_L"] < 1e8, f"Coordinate basis well conditioned (cond L = {c['condition_L']:.3g})"))
+        if res.coord_report.get("veda_dd2_export"):
+            items.append(self._badge(None, res.coord_report["veda_dd2_export"]))
+        omitted = res.basis.info.get("omitted_environment_cartesians")
+        if omitted:
+            items.append(self._badge(None, f"Dependent projected environment Cartesians omitted ({', '.join(omitted)})"))
         v = res.validation
         if v and v.get("status") == "compared":
             items.append(self._badge(v["ted_fraction_within_1pp"] > 0.98,
@@ -497,7 +564,8 @@ class Main(QtWidgets.QMainWindow):
         <h3>Checks</h3><p>{'<br>'.join(items)}</p>
         <h3>Analysis</h3><p>Basis case <b>{c['case']}</b>: {res.basis.n_internal} internal coordinates on
         {len(res.basis.subsystem)} subsystem atoms ({c['subsystem_choice']}); {len(res.basis.labels)} coordinates,
-        {res.modes.n} modes.<br>Masses: {j.mass_source}.<br>Time: {res.timings['total_s']:.1f} s.</p>
+        {res.modes.n} modes ({res.modes.n_rigid} rigid motions projected out).<br>
+        Masses: {j.mass_source}.<br>Time: {res.timings['total_s']:.1f} s.</p>
         {'<ul>' + notes + '</ul>' if notes else ''}
         {self._fragments_html(c)}
         <p>Results: <a href='file:///{out}'>{out}</a></p>"""
@@ -526,11 +594,12 @@ class Main(QtWidgets.QMainWindow):
         if len(rows):
             self.table.selectRow(0)
 
-    def _show_mode(self, row):
+    def _show_mode(self, current):
         r = self.res
-        if r is None or row < 0 or row >= len(self.model.rows):
+        source_index = self.sorted_modes.mapToSource(current)
+        if r is None or not source_index.isValid():
             return
-        k = self.model.rows[row]
+        k = self.model.rows[source_index.row()]
         fig = self.detail.fig
         fig.clear()
         ax1, ax2 = fig.subplots(1, 2, gridspec_kw={"width_ratios": [3, 2]})
@@ -550,40 +619,25 @@ class Main(QtWidgets.QMainWindow):
         ax2.set_xlabel("group total %")
         self.detail.draw_idle()
 
-    def _draw_spectrum(self):
-        r = self.res
-        fig = self.spec.fig
-        fig.clear()
-        ax = fig.add_subplot(111)
-        f = r.scaled
-        ir = r.modes.ir_km_mol if r.modes.ir_km_mol is not None else np.ones(r.modes.n)
-        ax.vlines(f, 0, ir, color="#c5ccd4", lw=0.7)
-        sc = ax.scatter(f, ir, c=np.clip(r.subsystem_ted, 0, 100), cmap="viridis", vmin=0, vmax=100, s=16, picker=5,
-                        zorder=3)
-        fig.colorbar(sc, ax=ax, label="subsystem TED %")
-        ax.set_xlabel("scaled wavenumber / cm⁻¹")
-        ax.set_ylabel("IR intensity / km mol⁻¹")
-        ax.invert_xaxis()
-        ax.set_title("Click a point to open that mode", fontsize=9)
-        self.spec.draw_idle()
-
-    def _picked(self, ev):
-        if self.res is None or not len(ev.ind):
+    def _picked(self, k):
+        if self.res is None:
             return
-        k = int(ev.ind[0])
         self.only_s.setChecked(False)
         self.wmin.setValue(-5000)
         self.wmax.setValue(5000)
-        rows = list(self.model.rows)
-        if k in rows:
+        if k in self.model.rows:
+            source_index = self.model.index(self.model.rows.index(k), 0)
+            sorted_index = self.sorted_modes.mapFromSource(source_index)
             self.tabs.setCurrentIndex(1)
-            self.table.selectRow(rows.index(k))
+            self.table.selectRow(sorted_index.row())
 
 
 def main(argv=None):
+    set_process_identity()
     app = QtWidgets.QApplication.instance() or QtWidgets.QApplication(sys.argv if argv is None else argv)
     app.setStyle("Fusion")
     app.setApplicationName("PEDRO")
+    app.setWindowIcon(app_icon())
     if sys.platform == "win32":
         app.setFont(QtGui.QFont("Segoe UI", 9))
     w = Main()

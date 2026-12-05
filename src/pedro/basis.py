@@ -1,11 +1,10 @@
 """Square coordinate bases for isolated molecules and for a subsystem embedded in a larger Hessian.
 
 Cases (docs/theory.md, section 8):
-  isolated  internal coordinates of the whole molecule                               3N-6 coordinates, projected modes
-  F         internals of subsystem S + Cartesians of every environment atom E         3N-6, projected modes (default)
-  Fprime    internals of S + 6 rigid-body coordinates of S + Cartesians of E         3N, unprojected modes
-  P         partial Hessian, mobile set M (S, or S plus part of E): internals of S + 6 rigid-body of S
-            + Cartesians of the mobile environment atoms                             3N_M, partial modes
+  isolated  internal coordinates of the whole molecule, for the projected modes
+  F         internals of subsystem S + independent environment Cartesians, for the projected modes
+  Fprime    internals of S + rigid-body coordinates of S + Cartesians of E, for unprojected modes
+  P         partial Hessian, mobile set M: internals and rigid-body coordinates of S + mobile environment Cartesians
 """
 
 from __future__ import annotations
@@ -13,8 +12,10 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 
 import numpy as np
+from scipy.linalg import qr
 
 from . import coordinates as co
+from .harmonic import rigid_basis
 
 
 @dataclass
@@ -27,10 +28,15 @@ class Basis:
     subsystem: np.ndarray            # 0-based atoms of S
     environment: np.ndarray          # 0-based atoms of E
     info: dict = field(default_factory=dict)
+    n_rigid: int = 0
 
     @property
     def n_internal(self):
         return len(self.internal)
+
+    @property
+    def environment_start(self):
+        return self.n_internal + self.n_rigid
 
     def group_index(self):
         out: dict[str, list[int]] = {}
@@ -106,30 +112,34 @@ def auto_subsystem(job, bonds=None):
     return np.array(pick["atoms"]), why, frs
 
 
-def rigid_rows(atoms, xyz, masses, n3):
-    """B rows of the 3 center-of-mass translations and 3 linearized rotations (about the principal axes) of `atoms`.
+def rigid_rows(atoms, xyz, masses, n3, rigid_rank=None):
+    """B rows of the 3 center-of-mass translations and available principal-axis rotations of `atoms`.
     Rotation rows are scaled by 1 angstrom so all rows have length units; TED does not depend on row scaling."""
     atoms = np.asarray(atoms)
     m = masses[atoms]
     M = m.sum()
     r = xyz[atoms] - np.average(xyz[atoms], axis=0, weights=m)
-    I = np.einsum("a,ab,ac->bc", m, r, r)
-    I = np.trace(I) * np.eye(3) - I
-    w, axes = np.linalg.eigh(I)
+    if rigid_rank is None:
+        rigid_rank = rigid_basis(xyz[atoms], m).shape[1]
+    # Rotational-displacement singular values are the square roots of the principal moments.
+    # This avoids subtracting nearly equal inertia components near the linear limit.
+    rotations = np.cross(np.eye(3)[:, None, :], r[None, :, :])
+    weighted = (rotations * np.sqrt(m)[None, :, None]).reshape(3, -1)
+    axes, radii, _ = np.linalg.svd(weighted, full_matrices=False)
     rows = []
+    labels = ["T_x(S)", "T_y(S)", "T_z(S)"]
     for e in np.eye(3):
         row = np.zeros((n3 // 3, 3))
         row[atoms] = (m / M)[:, None] * e[None, :]
         rows.append(row.reshape(-1))
-    Iinv = np.linalg.pinv(I)
-    for k in range(3):
-        ax = axes[:, k]
-        # theta_k = ax . I^-1 sum_a m_a r_a x dx_a  ->  d theta_k / d dx_a = m_a (I^-1 ax) x r_a ... written as a row:
-        v = Iinv @ ax
+    for k in range(rigid_rank - 4, -1, -1):
+        # Each row returns the infinitesimal rotation angle about its principal axis.
+        v = axes[:, k] / radii[k] ** 2
         row = np.zeros((n3 // 3, 3))
         row[atoms] = m[:, None] * np.cross(r, v[None, :]) * (-1.0)
         rows.append(row.reshape(-1) * co.R_REF_BOHR)
-    return np.vstack(rows), ["T_x(S)", "T_y(S)", "T_z(S)", "R_1(S)", "R_2(S)", "R_3(S)"]
+        labels.append(f"R_{3 - k}(S)")
+    return np.vstack(rows), labels
 
 
 def _env_group(a, job):
@@ -139,22 +149,49 @@ def _env_group(a, job):
     return "environment"
 
 
-def build(job, case, internal, subsystem, mobile=None, user_groups=None):
+def _independent_environment_rows(rows, n_internal, mode_vectors):
+    """Retain all internal rows and pivot the environment rows in the remaining vibrational directions."""
+    n_modes = mode_vectors.shape[1]
+    amplitudes = rows @ mode_vectors
+    if n_internal:
+        q, _ = np.linalg.qr(amplitudes[:n_internal].T)
+        environment = amplitudes[n_internal:] - (amplitudes[n_internal:] @ q) @ q.T
+    else:
+        environment = amplitudes
+    _, _, pivots = qr(environment.T, mode="economic", pivoting=True)
+    pick = np.sort(pivots[:n_modes - n_internal]) + n_internal
+    return np.r_[np.arange(n_internal), pick]
+
+
+def build(job, case, internal, subsystem, mobile=None, user_groups=None, *, subsystem_rigid=None, mode_vectors=None):
     """Assemble the basis. `internal` are the internal coordinates of S (global atom indices)."""
     n = job.natoms
     n3 = 3 * n
-    S = np.array(sorted(subsystem))
-    E = np.array(sorted(set(range(n)) - set(S.tolist())))
+    S = np.array(sorted(subsystem), dtype=int)
+    E = np.array(sorted(set(range(n)) - set(S.tolist())), dtype=int)
     el = job.elements
     rows = [co.coordinate_row(c, job.xyz_bohr) for c in internal]
     labels = [c.label for c in internal]
     groups = [co.coordinate_class(c, el) for c in internal]
     info = {}
+    n_rigid = 0
+    if subsystem_rigid is None:
+        subsystem_rigid = rigid_basis(job.xyz_bohr[S], job.masses[S])
+    bend_rows = [row for row, coord in zip(rows, internal) if co.has_linear_bend(coord)]
+    if bend_rows:
+        # Near-linear bend axes are held fixed at the reference geometry. Remove the lab-frame
+        # rotation component so the internal rows describe only motion relative to the subsystem.
+        indices = (3 * S[:, None] + np.arange(3)).ravel()
+        weights = np.repeat(np.sqrt(job.masses[S]), 3)
+        for row in bend_rows:
+            mass_weighted = row[indices] / weights
+            row[indices] -= ((mass_weighted @ subsystem_rigid) @ subsystem_rigid.T) * weights
     if case in ("Fprime", "P"):
-        R, names = rigid_rows(S, job.xyz_bohr, job.masses, n3)
+        R, names = rigid_rows(S, job.xyz_bohr, job.masses, n3, subsystem_rigid.shape[1])
+        n_rigid = len(names)
         rows += list(R)
         labels += names
-        groups += ["subsystem rigid-body"] * 6
+        groups += ["subsystem rigid-body"] * n_rigid
     if case == "isolated":
         if len(E):
             raise ValueError("isolated case requires the subsystem to be the whole structure")
@@ -177,5 +214,10 @@ def build(job, case, internal, subsystem, mobile=None, user_groups=None):
                 labels.append(f"{ax}({el[a]}{a + 1})")
                 g = user_groups.get(int(a)) if user_groups else None
                 groups.append(g or _env_group(a, job))
-    return Basis(case=case, B=np.vstack(rows), labels=labels, groups=groups, internal=list(internal),
-                 subsystem=S, environment=E, info=info)
+    matrix = np.vstack(rows)
+    if case == "F" and mode_vectors is not None and len(rows) > mode_vectors.shape[1]:
+        keep = _independent_environment_rows(matrix, len(internal), mode_vectors)
+        info["omitted_environment_cartesians"] = [labels[i] for i in sorted(set(range(len(labels))) - set(keep))]
+        matrix, labels, groups = matrix[keep], [labels[i] for i in keep], [groups[i] for i in keep]
+    return Basis(case=case, B=matrix, labels=labels, groups=groups, internal=list(internal),
+                 subsystem=S, environment=E, info=info, n_rigid=n_rigid)

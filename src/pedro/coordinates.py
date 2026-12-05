@@ -3,6 +3,8 @@
 Primitive conventions (all angles in radians, lengths in bohr; atom indices 0-based):
   stretch(a, b)        r = |x_b - x_a|
   bend(a, b, c)        angle a-b-c with b the apex, in [0, pi]
+  linear_bend_i(a,b,c) component of unit(b->a) + unit(b->c) along the i-th transverse direction,
+                       dimensionless (radian-equivalent for small deviations from 180 degrees)
   torsion(a, b, c, d)  dihedral between planes (a, b, c) and (b, c, d), in (-pi, pi]; IUPAC sign
   oop(a, b, c, d)      VEDA 'OUT A B C D': angle between the bond vector D->A and the plane (B, C, D);
                        D is the central atom; arcsin of the unit normal (B-D)x(C-D) dotted with the unit D->A
@@ -17,16 +19,19 @@ import itertools
 import json
 import math
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 import numpy as np
 
 from .constants import BOHR_TO_ANG, COVALENT_RADII
 
-GREEK = {"stretch": "ν", "bend": "δ", "torsion": "τ", "oop": "γ"}
-ASCII = {"stretch": "nu", "bend": "delta", "torsion": "tau", "oop": "gamma"}
-NATOMS = {"stretch": 2, "bend": 3, "torsion": 4, "oop": 4}
+LINEAR_BENDS = ("linear_bend_1", "linear_bend_2")
+LINEAR_ANGLE_DEG = 175.0
+GREEK = {"stretch": "ν", "bend": "δ", "torsion": "τ", "oop": "γ", LINEAR_BENDS[0]: "δ₁", LINEAR_BENDS[1]: "δ₂"}
+ASCII = {"stretch": "nu", "bend": "delta", "torsion": "tau", "oop": "gamma",
+         LINEAR_BENDS[0]: "delta1", LINEAR_BENDS[1]: "delta2"}
+NATOMS = {"stretch": 2, "bend": 3, "torsion": 4, "oop": 4, LINEAR_BENDS[0]: 3, LINEAR_BENDS[1]: 3}
 DASH = "–"
 
 
@@ -34,6 +39,7 @@ DASH = "–"
 class Primitive:
     kind: str
     atoms: tuple[int, ...]
+    axis: tuple[float, float, float] | None = None  # equilibrium transverse direction, fixed when taking derivatives
 
     def label(self, elements, ascii_only=False) -> str:
         names = [f"{elements[a]}{a + 1}" for a in self.atoms]
@@ -64,6 +70,46 @@ def _unit(v):
     return v / np.linalg.norm(v)
 
 
+def _linear_bend_axes(atoms, x):
+    a, b, c = atoms
+    u, v = x[a] - x[b], x[c] - x[b]
+    if min(np.linalg.norm(u), np.linalg.norm(v)) < 1e-12:
+        raise ValueError("a linear bend needs two nonzero bond lengths")
+    left, right = _unit(u), _unit(v)
+    if np.linalg.norm(left - right) < 1e-12:
+        raise ValueError("a linear bend needs two distinct bond directions")
+    longitudinal = _unit(left - right)
+    reference = left + right
+    if np.linalg.norm(reference) < 1e-10:
+        reference = np.eye(3)[np.argmin(np.abs(longitudinal))]
+    first = _unit(reference - (reference @ longitudinal) * longitudinal)
+    return first, np.cross(longitudinal, first)
+
+
+def _linear_bend_axis(p, x):
+    if p.axis is not None:
+        return np.asarray(p.axis)
+    return _linear_bend_axes(p.atoms, x)[LINEAR_BENDS.index(p.kind)]
+
+
+def has_linear_bend(c):
+    return any(p.kind in LINEAR_BENDS for p, _ in c.components)
+
+
+def bind_linear_bends(coords, x):
+    """Rebuild the two reference directions from the equilibrium geometry of a loaded set.
+
+    A collinear angle has no unique transverse azimuth. The native JSON stores the component and
+    atom triple. Rebuilding on the target matches the coordinate convention in that geometry.
+    """
+    def bind(p):
+        axes = _linear_bend_axes(p.atoms, x)
+        return replace(p, axis=tuple(axes[LINEAR_BENDS.index(p.kind)]))
+
+    return [replace(c, components=[(bind(p) if p.kind in LINEAR_BENDS else p, w) for p, w in c.components])
+            if has_linear_bend(c) else c for c in coords]
+
+
 def value(p: Primitive, x) -> float:
     a = p.atoms
     if p.kind == "stretch":
@@ -72,6 +118,9 @@ def value(p: Primitive, x) -> float:
         u, v = x[a[0]] - x[a[1]], x[a[2]] - x[a[1]]
         c = np.dot(u, v) / (np.linalg.norm(u) * np.linalg.norm(v))
         return float(math.acos(max(-1.0, min(1.0, c))))
+    if p.kind in LINEAR_BENDS:
+        u, v = x[a[0]] - x[a[1]], x[a[2]] - x[a[1]]
+        return float(_linear_bend_axis(p, x) @ (_unit(u) + _unit(v)))
     if p.kind == "torsion":
         b1, b2, b3 = x[a[1]] - x[a[0]], x[a[2]] - x[a[1]], x[a[3]] - x[a[2]]
         n1, n2 = np.cross(b1, b2), np.cross(b2, b3)
@@ -99,6 +148,13 @@ def b_row(p: Primitive, x) -> np.ndarray:
         s = math.sqrt(max(1e-300, 1.0 - c * c))
         da = (c * eu - ev) / (lu * s)
         dc = (c * ev - eu) / (lv * s)
+        row[a[0]], row[a[2]], row[a[1]] = da, dc, -(da + dc)
+    elif p.kind in LINEAR_BENDS:
+        u, v = x[a[0]] - x[a[1]], x[a[2]] - x[a[1]]
+        lu, lv = np.linalg.norm(u), np.linalg.norm(v)
+        eu, ev = u / lu, v / lv
+        e = _linear_bend_axis(p, x)
+        da, dc = (e - (e @ eu) * eu) / lu, (e - (e @ ev) * ev) / lv
         row[a[0]], row[a[2]], row[a[1]] = da, dc, -(da + dc)
     elif p.kind == "torsion":
         # Blondel & Karplus, J. Comput. Chem. 17, 1132 (1996): singularity-free form
@@ -130,6 +186,8 @@ def b_row(p: Primitive, x) -> np.ndarray:
 
 def b_row_numeric(p: Primitive, x, h=1e-5) -> np.ndarray:
     """Central finite differences of `value` (test oracle only)."""
+    if p.kind in LINEAR_BENDS and p.axis is None:
+        p = replace(p, axis=tuple(_linear_bend_axis(p, x)))
     flat = x.reshape(-1).astype(float)
     out = np.zeros(flat.size)
     for i in {3 * k + c for k in p.atoms for c in range(3)}:
@@ -221,27 +279,71 @@ def fragments(atoms, bonds) -> list[list[int]]:
 
 
 # ----------------------------------------------------------------------------- automatic coordinate set
-def primitive_candidates(elements, x, bonds, linear_deg=175.0) -> list[Primitive]:
+def _angle_key(a, b, c):
+    return (min(a, c), b, max(a, c))
+
+
+def _long_torsions(x, neighbors, linear_angles, singular_angles, sin_cutoff):
+    """Connect noncollinear ends across one or more consecutive linear bends."""
+    torsions = set()
+    for b, bonded in enumerate(neighbors):
+        for a, c in itertools.permutations(sorted(bonded), 2):
+            if _angle_key(a, b, c) in singular_angles:
+                continue
+            pending = [(b, c, {a, b, c})]
+            while pending:
+                previous, end, visited = pending.pop()
+                for d in neighbors[end] - visited:
+                    angle = _angle_key(previous, end, d)
+                    if angle in linear_angles:
+                        pending.append((end, d, visited | {d}))
+                    elif previous != b and angle not in singular_angles:
+                        axis = _unit(x[end] - x[b])
+                        start_plane = np.linalg.norm(np.cross(_unit(x[a] - x[b]), axis))
+                        end_plane = np.linalg.norm(np.cross(_unit(x[d] - x[end]), axis))
+                        if min(start_plane, end_plane) > sin_cutoff:
+                            atoms = (a, b, end, d)
+                            torsions.add(min(atoms, atoms[::-1]))
+    return [Primitive("torsion", atoms) for atoms in sorted(torsions)]
+
+
+def primitive_candidates(elements, x, bonds, linear_deg=LINEAR_ANGLE_DEG) -> list[Primitive]:
     nb = _neighbors(len(elements), bonds)
     out = [Primitive("stretch", (i, j)) for i, j in bonds]
+    linear_angles = set()
+    singular_angles = set()
+    threshold = math.radians(linear_deg) - 1e-12
     for b in sorted({a for bond in bonds for a in bond}):
         for a, c in itertools.combinations(sorted(nb[b]), 2):
-            if math.degrees(value(Primitive("bend", (a, b, c)), x)) >= linear_deg:
-                raise NotImplementedError(f"Near-linear angle {elements[a]}{a+1}-{elements[b]}{b+1}-{elements[c]}{c+1}: "
-                                          "linear-bend coordinates are not implemented; supply a .dd2 coordinate set")
-            out.append(Primitive("bend", (a, b, c)))
+            atoms = (a, b, c)
+            bend = Primitive("bend", atoms)
+            angle = value(bend, x)
+            if angle >= threshold:
+                linear_angles.add(atoms)
+                singular_angles.add(atoms)
+                out.extend(Primitive(kind, atoms, tuple(axis))
+                           for kind, axis in zip(LINEAR_BENDS, _linear_bend_axes(atoms, x)))
+            elif angle > math.pi - threshold:
+                out.append(bend)
+            else:
+                singular_angles.add(atoms)
     for d in sorted({a for bond in bonds for a in bond}):
         if len(nb[d]) == 3:
             ring = sorted(nb[d])
             for k in range(3):
                 a = ring[k]
                 b, c = [r for r in ring if r != a]
-                out.append(Primitive("oop", (a, b, c, d)))
+                if _angle_key(b, d, c) not in singular_angles:
+                    plane = np.cross(x[b] - x[d], x[c] - x[d])
+                    if abs(_unit(plane) @ _unit(x[a] - x[d])) < 1 - 1e-12:
+                        out.append(Primitive("oop", (a, b, c, d)))
     for b, c in bonds:
         for a in sorted(nb[b] - {c}):
             for d in sorted(nb[c] - {b}):
-                if a != d:
+                if a != d and _angle_key(a, b, c) not in singular_angles and _angle_key(b, c, d) not in singular_angles:
                     out.append(Primitive("torsion", (a, b, c, d)))
+    if linear_angles:
+        out.extend(_long_torsions(x, nb, linear_angles, singular_angles, math.sin(math.pi - threshold)))
     return out
 
 
@@ -264,27 +366,35 @@ def natural_xh2(elements, bonds) -> list[Coordinate]:
 
 
 def _candidates(elements, x, bonds):
-    nat = natural_xh2(elements, bonds)
+    prims = primitive_candidates(elements, x, bonds)
+    ordinary_bends = {p.atoms for p in prims if p.kind == "bend"}
+    nat = [c for c in natural_xh2(elements, bonds)
+           if c.kind != "bend" or c.components[0][0].atoms in ordinary_bends]
     covered = {(p.kind, p.atoms) for c in nat for p, _ in c.components}
-    order = {"stretch": 0, "bend": 1, "oop": 2, "torsion": 3}
-    prims = sorted((p for p in primitive_candidates(elements, x, bonds) if (p.kind, p.atoms) not in covered),
-                   key=lambda p: order[p.kind])
+    order = {"stretch": 0, "bend": 1, LINEAR_BENDS[0]: 1, LINEAR_BENDS[1]: 1, "oop": 2, "torsion": 3}
+    prims = sorted((p for p in prims if (p.kind, p.atoms) not in covered), key=lambda p: order[p.kind])
     stretches = [Coordinate(p.label(elements), p.kind, [(p, 1.0)], "bond_stretch") for p in prims if p.kind == "stretch"]
     rest = [Coordinate(p.label(elements), p.kind, [(p, 1.0)], "primitive_fill") for p in prims if p.kind != "stretch"]
     return [c for c in nat if c.kind.startswith("stretch")] + stretches + [c for c in nat if c.kind == "bend"] + rest
 
 
-def select_nonredundant(coords, x, target, tol):
+def select_nonredundant(coords, x, target, tol, cart_indices=None, motion_basis=None):
     """Greedy Gram-Schmidt on dimensionally scaled B rows, in chemical priority order."""
     B = scaled_b_matrix(coords, x)
+    if cart_indices is not None:
+        B = B[:, cart_indices]
+    row_norms = np.linalg.norm(B, axis=1)
+    if motion_basis is not None:
+        B = B - (B @ motion_basis) @ motion_basis.T
     basis, kept = [], []
-    for c, row in zip(coords, B):
+    for c, row, row_norm in zip(coords, B, row_norms):
         r = row.copy()
         for q in basis:
             r -= (r @ q) * q
-        rel = np.linalg.norm(r) / max(np.linalg.norm(row), 1e-300)
+        norm = np.linalg.norm(r)
+        rel = norm / max(row_norm, 1e-300)
         if rel > tol:
-            basis.append(r / np.linalg.norm(r))
+            basis.append(r / norm)
             kept.append(c)
             if len(kept) == target:
                 break
@@ -294,24 +404,34 @@ def select_nonredundant(coords, x, target, tol):
 TOL_CASCADE = (0.1, 0.05, 0.02, 0.01, 1e-3)
 
 
-def build(elements, x, atoms=None, bonds=None, linear=False):
+def build(elements, x, atoms=None, bonds=None, linear=None, motion_basis=None):
     """Automatic non-redundant set for `atoms` (all atoms if None). Returns (coordinates, report).
 
-    Target size is 3n-6 (3n-5 for linear fragments). The strictest tolerance in TOL_CASCADE that still gives a
-    complete set is used (the 0.1 level is the most stable under small geometry perturbations; measured on
-    a planar C2v test molecule in dev versions)."""
+    Target size is 3n minus the fragment's rigid-motion rank. An optional motion_basis holds orthonormal
+    Cartesian displacements of the selected atoms (arranged in the same order as atoms), using the caller's rank
+    convention. The strictest tolerance in TOL_CASCADE that still gives a complete set is used."""
     atoms = list(range(len(elements))) if atoms is None else sorted(atoms)
+    if len(atoms) < 2:
+        raise ValueError("an internal-coordinate analysis requires at least two bonded atoms")
     if bonds is None:
         bonds = infer_bonds(elements, x, atoms)
     frs = fragments(atoms, bonds)
     if len(frs) > 1:
         raise ValueError(f"The selected atoms form {len(frs)} disconnected fragments (sizes {[len(f) for f in frs]}); "
                          "an automatic internal-coordinate set needs one bonded molecule")
-    target = 3 * len(atoms) - (5 if linear else 6)
+    if motion_basis is None:
+        from .harmonic import rigid_basis
+        motion_basis = rigid_basis(x[atoms], np.ones(len(atoms)))
+    rigid_rank = motion_basis.shape[1] if linear is None else (5 if linear else 6)
+    target = 3 * len(atoms) - rigid_rank
     cand = _candidates(elements, x, bonds)
+    if not cand:
+        raise ValueError("there are no chemically defined coordinate candidates for the selected atoms")
+    linear_count = sum(has_linear_bend(c) for c in cand)
+    cart_indices = (3 * np.asarray(atoms)[:, None] + np.arange(3)).ravel() if linear_count else None
     tried = []
     for tol in TOL_CASCADE:
-        kept = select_nonredundant(cand, x, target, tol)
+        kept = select_nonredundant(cand, x, target, tol, cart_indices, motion_basis if linear_count else None)
         tried.append({"tolerance": tol, "n_selected": len(kept)})
         if len(kept) == target:
             break
@@ -320,6 +440,7 @@ def build(elements, x, atoms=None, bonds=None, linear=False):
     for k, c in enumerate(kept, 1):
         c.id = f"S{k}"
     return kept, {"source": "automatic", "n_candidates": len(cand), "n_target": target, "tolerance": tol,
+                  "linear_bend_candidates": linear_count, "linear_bend_coordinates": sum(has_linear_bend(c) for c in kept),
                   "cascade": tried, "n_bonds": len(bonds), "set_id": set_id(kept, elements)}
 
 
@@ -333,10 +454,34 @@ _DD2_KIND = {"STRE": "stretch", "BEND": "bend", "TORS": "torsion", "OUT": "oop"}
 _KIND_DD2 = {v: k for k, v in _DD2_KIND.items()}
 
 
+def can_export_dd2(coords) -> bool:
+    return all(p.kind in _KIND_DD2 for c in coords if not c.is_cartesian for p, _ in c.components)
+
+
 def _check(p, n):
-    k = NATOMS[p.kind]
+    k = NATOMS.get(p.kind)
+    if k is None:
+        raise ValueError(f"unsupported coordinate primitive {p.kind!r}")
     if len(p.atoms) != k or len(set(p.atoms)) != k or not all(0 <= a < n for a in p.atoms):
         raise ValueError(f"invalid atoms {[a + 1 for a in p.atoms]} for {p.kind} with {n} atoms")
+
+
+def remap_coordinate(c, atom_map, source_elements=None, target_elements=None):
+    """Transfer atom indices and update generated primitive labels when both element lists are known."""
+    source_count = len(atom_map) if source_elements is None else min(len(atom_map), len(source_elements))
+    components = []
+    for p, weight in c.components:
+        if not all(0 <= a < source_count for a in p.atoms):
+            raise ValueError(f"the atom map does not cover coordinate {c.label!r}")
+        mapped = Primitive(p.kind, tuple(int(atom_map[a]) for a in p.atoms))
+        if target_elements is not None:
+            _check(mapped, len(target_elements))
+        components.append((mapped, weight))
+    label = c.label
+    if (source_elements is not None and target_elements is not None and len(components) == 1
+            and c.rule in {"bond_stretch", "primitive_fill"} and label == c.components[0][0].label(source_elements)):
+        label = components[0][0].label(target_elements)
+    return replace(c, label=label, components=components)
 
 
 def import_dd2(path, elements, atom_map=None) -> list[Coordinate]:
@@ -382,7 +527,9 @@ def export_dd2(coords, elements, x, path=None) -> str:
     only on the first line of a combination, values in angstrom (6 decimals) or degrees (2 decimals), CRLF line
     endings. Each combination is scaled so its largest coefficient is +-1 (TED and PED do not depend on the scale of a
     coordinate, theory section 5), so that VEDA's two-decimal coefficients keep symmetric combinations exact.
-    Cartesian rows are skipped."""
+    Cartesian rows are skipped. Native JSON is required for linear-bend coordinates."""
+    if not can_export_dd2(coords):
+        raise ValueError("VEDA .dd2 export cannot represent linear bends; use PEDRO coordinate JSON")
     lines = []
     for k, c in enumerate([c for c in coords if not c.is_cartesian], 1):
         s = max(abs(w) for _, w in c.components) or 1.0
@@ -412,7 +559,7 @@ def export_json(coords, elements) -> dict:
                             for c in coords if not c.is_cartesian]}
 
 
-def import_json(path, elements) -> list[Coordinate]:
+def import_json(path, elements, atom_map=None) -> list[Coordinate]:
     d = json.loads(Path(path).read_text(encoding="utf-8"))
     if d.get("format") != FORMAT:
         raise ValueError(f"{path}: not a {FORMAT} file")
@@ -420,17 +567,22 @@ def import_json(path, elements) -> list[Coordinate]:
     for k, c in enumerate(d["coordinates"], 1):
         comps = []
         for comp in c["components"]:
-            p = Primitive(comp["primitive"], tuple(a - 1 for a in comp["atoms_1based"]))
-            _check(p, len(elements))
+            numbers = comp["atoms_1based"]
+            if not all(type(a) is int and a >= 1 for a in numbers):
+                raise ValueError(f"invalid 1-based atom numbers {numbers!r} in coordinate {c['label']!r}")
+            p = Primitive(comp["primitive"], tuple(a - 1 for a in numbers))
+            if atom_map is None:
+                _check(p, len(elements))
             comps.append((p, float(comp["coefficient"])))
-        out.append(Coordinate(c["label"], c["kind"], comps, c.get("rule", "imported"), f"S{k}"))
+        coord = Coordinate(c["label"], c["kind"], comps, c.get("rule", "imported"), f"S{k}")
+        out.append(coord if atom_map is None else remap_coordinate(coord, atom_map, d.get("elements"), elements))
     return out
 
 
 def load_set(path, elements, atom_map=None) -> list[Coordinate]:
     if str(path).lower().endswith(".dd2"):
         return import_dd2(path, elements, atom_map)
-    return import_json(path, elements)
+    return import_json(path, elements, atom_map)
 
 
 # ----------------------------------------------------------------------------- classification for summaries
@@ -442,5 +594,7 @@ def coordinate_class(c: Coordinate, elements) -> str:
     if kinds == {"stretch"}:
         pairs = {DASH.join(sorted((elements[p.atoms[0]], elements[p.atoms[1]]))) for p, _ in c.components}
         return f"ν({'/'.join(sorted(pairs))})"
+    if kinds and kinds <= set(LINEAR_BENDS):
+        return "δ (linear bend)"
     return {"bend": "δ (bend)", "torsion": "τ (torsion)", "oop": "γ (out-of-plane)"}.get(next(iter(kinds)), "mixed") \
         if len(kinds) == 1 else "mixed"

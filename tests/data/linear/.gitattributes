@@ -1,0 +1,2 @@
+# Preserve ORCA's line endings, space padding and final blank lines in the original Hessians.
+*.hess -text whitespace=-blank-at-eol,-blank-at-eof

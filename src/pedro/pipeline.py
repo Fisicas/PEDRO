@@ -153,11 +153,16 @@ def _auto_transfer(job, coord_path, opts, S, say):
     if src is None or Path(src).resolve() == Path(job.source).resolve():
         return None, None
     sj = load_job(src)
-    if sj.natoms == job.natoms and sj.elements == job.elements:
-        return None, None                     # same molecule and numbering: no transfer needed
-    m = mapping.map_molecule(sj.elements, sj.xyz_bohr, job.elements, job.xyz_bohr, S.tolist())
+    matching_elements = sj.natoms == job.natoms and sj.elements == job.elements
+    explicit_json_source = opts.coords_molecule and Path(coord_path).suffix.lower() == ".json"
+    if matching_elements and not explicit_json_source:
+        return None, None
     src_set = co.load_set(coord_path, sj.elements)
-    coords = mapping.transfer(src_set, m["map"])
+    if matching_elements and not any(co.has_linear_bend(c) for c in src_set):
+        return None, None
+    # Identical element sequences can conceal reordered atoms of the same element.
+    m = mapping.map_molecule(sj.elements, sj.xyz_bohr, job.elements, job.xyz_bohr, S.tolist())
+    coords = mapping.transfer(src_set, m["map"], sj.elements, job.elements)
     dv = mapping.value_differences(src_set, sj.xyz_bohr, coords, job.xyz_bohr)
     say(f"Coordinate set transferred from {Path(src).name} by graph isomorphism "
         f"({m['n_isomorphisms']} isomorphisms; all-atom RMSD {m['rmsd_angstrom']:.3f} Å)")
@@ -233,6 +238,18 @@ def analyze(source, options: Options | None = None, progress=None) -> Result:
     say(f"Subsystem: {len(S)} atoms ({why}); basis case {case}")
 
     t1 = time.perf_counter()
+    if not len(S):
+        raise ValueError("The subsystem must contain at least one atom")
+    if case == "isolated" and job.natoms == 1:
+        raise ValueError("A single isolated atom has no vibrational modes")
+    subsystem_rigid = harmonic.rigid_basis(job.xyz_bohr[S], job.masses[S])
+    rigid_rank = subsystem_rigid.shape[1]
+    need = 3 * len(S) - rigid_rank
+    ignored_dd2 = None
+    if coord_path and Path(coord_path).suffix.lower() == ".dd2" and len(S) > 2 and rigid_rank == 5:
+        if opts.coords:
+            raise ValueError("VEDA .dd2 cannot represent both linear bends. Use automatic coordinates or a PEDRO coordinates.json file")
+        ignored_dd2, coord_path = coord_path, None
     transfer_info = None
     if coord_path:
         amap = _read_map(opts.atom_map) if opts.atom_map else None
@@ -243,13 +260,28 @@ def analyze(source, options: Options | None = None, progress=None) -> Result:
         bad = [c.label for c in internal if not c.atoms <= set(S.tolist())]
         if bad:
             raise ValueError(f"{len(bad)} coordinates use atoms outside the subsystem (first: {bad[0]})")
+        internal = co.bind_linear_bends(internal, job.xyz_bohr)
         coord_report = {"source": str(coord_path), "n": len(internal), "set_id": co.set_id(internal, job.elements),
                         "transfer": transfer_info}
-        need = 3 * len(S) - 6
         if len(internal) != need:
             raise ValueError(f"The coordinate set has {len(internal)} coordinates; the subsystem needs {need}")
     else:
-        internal, coord_report = co.build(job.elements, job.xyz_bohr, S.tolist())
+        cartesian_rigid = subsystem_rigid / np.repeat(np.sqrt(job.masses[S]), 3)[:, None]
+        motion_basis, _ = np.linalg.qr(cartesian_rigid)
+        internal, coord_report = co.build(job.elements, job.xyz_bohr, S.tolist(), motion_basis=motion_basis)
+    if ignored_dd2:
+        coord_report["ignored_dd2"] = ignored_dd2
+        say("Ignoring sibling .dd2 because it cannot represent both linear bends")
+    dd2_compatible = co.can_export_dd2(internal)
+    coord_report["linear_bend_coordinates"] = sum(co.has_linear_bend(coord) for coord in internal)
+    if not dd2_compatible:
+        coord_report["veda_dd2_export"] = ("Linear bends are saved in coordinates.json. "
+                                          "The VEDA .dd2 format used by PEDRO has no linear-bend type.")
+    if coord_report["linear_bend_coordinates"]:
+        coord_report["linear_bend_convention"] = ("Transverse components of the sum of the two bond unit vectors, "
+                                                   "with equilibrium axes held fixed for differentiation and the rows "
+                                                   "projected off subsystem rigid motion. Use combined contributions "
+                                                   "for degenerate bend pairs.")
     tm["coordinates_s"] = time.perf_counter() - t1
     say(f"Coordinates: {len(internal)} internal ({coord_report['source'] if 'source' in coord_report else 'automatic'})")
 
@@ -274,7 +306,8 @@ def analyze(source, options: Options | None = None, progress=None) -> Result:
     # ---- basis and distributions
     t3 = time.perf_counter()
     ug = _read_groups(opts.groups_csv) if opts.groups_csv else None
-    B = bs.build(job, case, internal, S, mobile=mobile, user_groups=ug)
+    B = bs.build(job, case, internal, S, mobile=mobile, user_groups=ug, subsystem_rigid=subsystem_rigid,
+                 mode_vectors=modes.Lx)
     if opts.coord_classes is not None:
         cls = coordinate_classes(internal, opts.coord_classes)
         B.groups[:len(internal)] = cls
@@ -297,18 +330,17 @@ def analyze(source, options: Options | None = None, progress=None) -> Result:
     veda_info = None
     F = ds.force_field(Linv, modes.eigenvalues)
     ped_diag = ds.morino_kuchitsu(L, F, modes.eigenvalues)
-    if case == "isolated":
+    if case == "isolated" and dd2_compatible:
         veda, veda_info = ds.veda_compatible_ped(T, np.sign(L).T)
 
     # ---- per-mode description (VEDA style, internal coordinates of S plus environment total)
-    has_rigid = case in ("Fprime", "P")
-    env_start = ni + 6 if has_rigid else ni
+    env_start = B.environment_start
     env_total = T[:, env_start:].sum(1)
     desc = []
     for k in range(modes.n):
         parts = [f"{lab} {val:.0f}" for lab, val in ds.top_contributions(T[k, :ni], B.labels[:ni], opts.ted_threshold)]
-        if has_rigid:
-            rigid_total = T[k, ni:ni + 6].sum()
+        if B.n_rigid:
+            rigid_total = T[k, ni:env_start].sum()
             if abs(rigid_total) >= opts.ted_threshold:
                 parts.append(f"[subsystem rigid-body {rigid_total:.0f}]")
         if abs(env_total[k]) >= opts.ted_threshold and case != "isolated":
@@ -318,6 +350,7 @@ def analyze(source, options: Options | None = None, progress=None) -> Result:
     # ---- checks
     checks = {"reconstruction": harmonic.compare_printed(modes.freqs, job.printed_freqs) if method == "full" else None,
               "n_imaginary": modes.n_imaginary, "condition_L": cond,
+              "subsystem_rigid_rank": rigid_rank, "n_rigid_removed": modes.n_rigid,
               "ted_closure_max_pp": float(np.max(np.abs(T.sum(1) - 100))),
               "ted_coordinate_closure_max_pp": float(np.max(np.abs(T.sum(0) - 100))),
               "subsystem_choice": why, "subsystem_atoms": bs.atom_ranges(S), "case": case,
@@ -332,7 +365,7 @@ def analyze(source, options: Options | None = None, progress=None) -> Result:
                                   "note": "Gaussian's default convergence threshold on the maximum force is 4.5e-4 Eh/bohr"}
     if case in ("Fprime", "P"):
         # exact identity for block-diagonal B: environment TED total = environment amplitude fraction
-        cart_total = T[:, ni + 6:].sum(1)
+        cart_total = T[:, env_start:].sum(1)
         env_atoms = B.environment if case == "Fprime" else [a for a in (mobile or []) if a not in set(S.tolist())]
         env_amp = 100.0 * q2[env_atoms].sum(0) if len(env_atoms) else np.zeros(modes.n)
         checks["identity_max_dev_pp"] = float(np.max(np.abs(cart_total - env_amp)))
@@ -364,9 +397,12 @@ def analyze(source, options: Options | None = None, progress=None) -> Result:
     res = Result(job=job, options=opts, modes=modes, basis=B, ted=T, ted_cluster=Tc, cluster_id=cid, group_totals=gt,
                  subsystem_ted=s_ted, subsystem_amplitude=s_amp, ped_diag=ped_diag, veda_ped=veda, checks=checks,
                  descriptions=desc, coord_report=coord_report, timings=tm, anharmonic=anh, resonance_screen=scr)
-    if "ved" in job.attachments and case == "isolated":
+    if "ved" in job.attachments and case == "isolated" and dd2_compatible:
         from .validate import compare_with_veda
         res.validation = compare_with_veda(res, job.attachments["ved"])
-        say(f"VEDA comparison: {100 * res.validation['ted_fraction_within_1pp']:.2f}% of TED entries within 1 pp")
+        if res.validation["status"] == "compared":
+            say(f"VEDA comparison: {100 * res.validation['ted_fraction_within_1pp']:.2f}% of TED entries within 1 pp")
+    elif "ved" in job.attachments and case == "isolated":
+        res.validation = {"status": "skipped", "reason": "Native linear-bend coordinates lack a corresponding VEDA .dd2 set"}
     say(f"Done in {tm['total_s']:.1f} s")
     return res

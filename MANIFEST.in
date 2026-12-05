@@ -3,6 +3,7 @@ recursive-include docs *.md *.png *.json *.py
 recursive-include branding *.svg *.png
 recursive-include examples *.md *.log *.gjf *.hess *.inp
 recursive-include tests *.py *.hess
+include tests/data/linear/README.md
 recursive-include scripts *.py
 recursive-include validation *.md *.json *.dd2 *.fmu *.ved *.gjf *.sha256 *.py
 include validation/own/veda_limits/veda_session_skra_v01.log

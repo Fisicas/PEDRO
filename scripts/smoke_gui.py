@@ -13,6 +13,220 @@ from pathlib import Path
 import sys
 
 
+def check_mode_sorting(window):
+    from PySide6 import QtCore, QtTest
+
+    table = window.table
+    table_model = table.model()
+    header = table.horizontalHeader()
+
+    def column(column_index):
+        return [table_model.index(row, column_index).data() for row in range(table_model.rowCount())]
+
+    def click_header(column_index):
+        x = header.sectionViewportPosition(column_index) + header.sectionSize(column_index) // 2
+        QtTest.QTest.mouseClick(header.viewport(), QtCore.Qt.LeftButton,
+                               pos=QtCore.QPoint(x, header.height() // 2))
+        QtCore.QCoreApplication.processEvents()
+
+    def check_detail(mode):
+        title = window.detail.fig.axes[0].get_title()
+        assert title.startswith(f"Mode {mode}:"), f"Expected mode {mode} in the detail plot, got {title!r}"
+
+    assert header.isSortIndicatorShown(), "The Modes header has no visible sort indicator"
+    assert header.sortIndicatorSection() == 2, "Expected the scaled column as the initial sort"
+    assert header.sortIndicatorOrder() == QtCore.Qt.DescendingOrder, "Expected descending initial sort"
+    assert column(2) == sorted(column(2), key=float, reverse=True), "Initial scaled values are out of order"
+    window.only_s.setChecked(False)
+    expected = list(range(1, window.res.modes.n + 1))
+    assert len(expected) > 10, "Sorting fixture needs both one- and two-digit mode numbers"
+
+    click_header(0)
+    numbers = [int(value) for value in column(0)]
+    assert numbers == expected[::-1], f"Expected descending numerical order on the first click, got {numbers}"
+    click_header(0)
+    assert [int(value) for value in column(0)] == expected, "A repeated header click did not reverse rows"
+
+    window.only_s.setChecked(True)
+    assert header.sortIndicatorSection() == 0 and header.sortIndicatorOrder() == QtCore.Qt.AscendingOrder, (
+        "Changing a filter did not preserve the selected sort"
+    )
+    window.only_s.setChecked(False)
+    assert [int(value) for value in column(0)] == expected, "Filtered rows did not preserve ascending order"
+
+    # With ascending mode numbers, a visual row has a different source row.
+    table.selectRow(2)
+    check_detail(expected[2])
+    window.spec.modePicked.emit(1)
+    assert table_model.index(table.currentIndex().row(), 0).data() == "2", "Spectrum pick selected the wrong row"
+    check_detail(2)
+
+
+def check_spectrum_view(window, export_dir):
+    import math
+    from PySide6 import QtCore, QtGui, QtTest
+
+    window.tabs.setCurrentIndex(2)
+    QtCore.QCoreApplication.processEvents()
+    view = window.spec
+    ax, canvas = view.ax, view.canvas
+
+    def point_at(frequency, intensity):
+        x, y = ax.transData.transform((frequency, intensity))
+        scale = canvas.devicePixelRatioF()
+        return QtCore.QPointF(x / scale, canvas.height() - y / scale)
+
+    def zoom(frequency):
+        local = point_at(frequency, sum(ax.get_ylim()) / 2)
+        event = QtGui.QWheelEvent(local, QtCore.QPointF(canvas.mapToGlobal(local.toPoint())),
+                                 QtCore.QPoint(), QtCore.QPoint(0, 120), QtCore.Qt.NoButton,
+                                 QtCore.Qt.ControlModifier, QtCore.Qt.ScrollUpdate, False)
+        QtCore.QCoreApplication.sendEvent(canvas, event)
+        QtCore.QCoreApplication.processEvents()
+
+    full_x, full_y = ax.get_xlim(), ax.get_ylim()
+    assert full_x[0] > full_x[1], "Expected descending wavenumber"
+    assert not ax.texts, "Peak labels should start off"
+    bend = float(window.res.scaled[0])
+    ax.set_xlim(bend + 80, bend - 40)
+    span_before = ax.get_xlim()[0] - ax.get_xlim()[1]
+    cursor_before = point_at(bend, sum(full_y) / 2).x()
+    zoom(bend)
+    cropped_x = ax.get_xlim()
+    assert 0 < cropped_x[0] - cropped_x[1] < span_before, "Ctrl+wheel did not zoom X"
+    assert abs(point_at(bend, sum(full_y) / 2).x() - cursor_before) < 2, "Zoom moved the cursor's wavenumber"
+    assert ax.get_ylim() == full_y, "The X zoom changed the Y limits"
+
+    view.scale_y()
+    cropped_y = ax.get_ylim()
+    assert ax.get_xlim() == cropped_x, "Scaling Y changed the X limits"
+    bend_intensity = max(window.res.modes.ir_km_mol[:2])
+    assert cropped_y[0] <= 0 < bend_intensity < cropped_y[1] < full_y[1], "Y did not scale to the visible peaks"
+    assert not list(Path(window.out).glob("spectrum*")), "The default PED/TED workflow wrote a spectrum export"
+    assert view.strong_labels.isChecked(), "Strongest labels should be the default labeling mode"
+    view.strong_labels.setChecked(False)
+    path = export_dir / "visible-bends.svg"
+    view.export_region(path, labels=True)
+    svg = path.read_text(encoding="utf-8")
+    assert "<svg" in svg and "% TED" in svg, "The visible region SVG is missing TED labels"
+    assert "Mode 1" in svg and "Mode 2" in svg, "The export omitted a member of the bend pair"
+    assert "Mode 3" not in svg and "Mode 4" not in svg, "The SVG included modes outside the crop"
+    assert ax.get_xlim() == cropped_x and ax.get_ylim() == cropped_y, "Export altered the view limits"
+    assert not ax.texts, "Labeled export turned on display labels"
+
+    coincident_bends = point_at(bend, bend_intensity)
+    QtTest.QTest.mouseClick(canvas, QtCore.Qt.RightButton, pos=coincident_bends.toPoint())
+    QtCore.QCoreApplication.processEvents()
+    nearby = [action.text().split(" · ")[0] for action in view.nearby_modes.actions()]
+    assert set(nearby) == {"Mode 1", "Mode 2"}, "The context menu omitted a coincident bend mode"
+    view.context_menu.close()
+
+    view.fit_xy()
+    QtCore.QCoreApplication.processEvents()
+    highest = point_at(window.res.scaled[-1], window.res.modes.ir_km_mol[-1])
+    start = highest.toPoint()
+    end = start + QtCore.QPoint(35, 30)
+    QtTest.QTest.mousePress(canvas, QtCore.Qt.LeftButton, pos=start)
+    assert window.tabs.currentIndex() == 2, "A marker press opened Modes before a drag could start"
+    move = QtGui.QMouseEvent(QtCore.QEvent.MouseMove, QtCore.QPointF(end),
+                             QtCore.QPointF(canvas.mapToGlobal(end)), QtCore.Qt.NoButton,
+                             QtCore.Qt.LeftButton, QtCore.Qt.NoModifier)
+    QtCore.QCoreApplication.sendEvent(canvas, move)
+    QtTest.QTest.mouseRelease(canvas, QtCore.Qt.LeftButton, pos=end)
+    QtCore.QCoreApplication.processEvents()
+    panned_x, panned_y = ax.get_xlim(), ax.get_ylim()
+    assert panned_x[0] > full_x[0] and panned_y[0] > full_y[0], "Dragging a peak marker did not pan both axes"
+    assert math.isclose(panned_x[0] - panned_x[1], full_x[0] - full_x[1]), "Pan changed the descending X span"
+    assert math.isclose(panned_y[1] - panned_y[0], full_y[1] - full_y[0]), "Pan changed the Y span"
+    assert window.tabs.currentIndex() == 2, "Dragging a peak marker opened the Modes tab"
+
+    view.fit_xy()
+    assert all(math.isclose(a, b) for a, b in zip(ax.get_xlim(), full_x)), "Fit X/Y did not restore X"
+    assert all(math.isclose(a, b) for a, b in zip(ax.get_ylim(), full_y)), "Fit X/Y did not restore Y"
+    QtCore.QCoreApplication.processEvents()
+    highest = point_at(window.res.scaled[-1], window.res.modes.ir_km_mol[-1])
+    QtTest.QTest.mouseClick(canvas, QtCore.Qt.LeftButton, pos=highest.toPoint())
+    QtCore.QCoreApplication.processEvents()
+    assert window.tabs.currentIndex() == 1, "Spectrum marker did not open the Modes tab"
+    assert window.table.currentIndex().siblingAtColumn(0).data() == str(window.res.modes.n)
+    view.strong_labels.setChecked(True)
+
+
+def check_spectrum_labels(window, export_dir):
+    from dataclasses import replace
+    import numpy as np
+    from PySide6 import QtCore, QtTest
+
+    window.tabs.setCurrentIndex(2)
+    QtCore.QCoreApplication.processEvents()
+    view, result = window.spec, window.res
+    modes = replace(result.modes, freqs=np.array([500., 800., 1100., 1400.]), ir_km_mol=np.array([7., 14., 22., 30.]))
+    ted = np.zeros_like(result.ted)
+    ted[:, 0] = [4.9, 10, -16, 24]
+    view.set_result(replace(result, modes=modes, ted=ted))
+    view.canvas.draw()
+
+    def labels():
+        return {item.get_text().splitlines()[0] for item in view.ax.texts}
+
+    def check_sticks(n):
+        assert len(view.ax.collections[0].get_segments()) == n, "Label filtering removed spectrum sticks"
+
+    def export(name):
+        path = export_dir / name
+        view.export_region(path, labels=True)
+        return path.read_text(encoding="utf-8")
+
+    assert not labels(), "Peak labels should start off"
+    view.set_peak_labels(True)
+    slider = view.label_cutoff
+    assert slider.orientation() == QtCore.Qt.Horizontal and slider.isEnabled()
+    assert (slider.minimum(), slider.maximum(), slider.singleStep(), slider.value()) == (0, 100, 1, 10)
+    assert "10%" in view.label_cutoff_value.text(), "The slider should show the current cutoff"
+    assert labels() == {"Mode 2", "Mode 3", "Mode 4"}, "Strong labels should apply the inclusive absolute TED cutoff"
+    check_sticks(4)
+    svg = export("strong-assignments.svg")
+    assert "Mode 1" not in svg and "Mode 2" in svg and "-16% TED" in svg and "Mode 4" in svg
+
+    original_sticks = np.array(view.ax.collections[0].get_segments())
+    original_limits = view.ax.get_xlim(), view.ax.get_ylim()
+    QtTest.QTest.keyClick(slider, QtCore.Qt.Key_Right)
+    assert slider.value() == 11 and "11%" in view.label_cutoff_value.text()
+    assert labels() == {"Mode 3", "Mode 4"}, "Raising the cutoff did not remove weaker labels"
+    svg = export("raised-cutoff.svg")
+    assert "Mode 2" not in svg and "-16% TED" in svg and "Mode 4" in svg
+    np.testing.assert_array_equal(view.ax.collections[0].get_segments(), original_sticks)
+    assert (view.ax.get_xlim(), view.ax.get_ylim()) == original_limits
+
+    QtTest.QTest.keyClick(slider, QtCore.Qt.Key_Home)
+    assert slider.value() == 0 and "0%" in view.label_cutoff_value.text()
+    assert labels() == {"Mode 1", "Mode 2", "Mode 3", "Mode 4"}, "Lowering the cutoff did not restore weaker labels"
+    np.testing.assert_array_equal(view.ax.collections[0].get_segments(), original_sticks)
+    assert (view.ax.get_xlim(), view.ax.get_ylim()) == original_limits
+
+    QtTest.QTest.keyClick(slider, QtCore.Qt.Key_End)
+    assert slider.value() == 100 and not labels()
+    view.strong_labels.setChecked(False)
+    assert not slider.isEnabled(), "The cutoff should be disabled when displaying all labels"
+    assert labels() == {"Mode 1", "Mode 2", "Mode 3", "Mode 4"}, "All labels should include weak assignments"
+    check_sticks(4)
+    assert "Mode 1" in export("all-assignments.svg"), "Labeled export did not follow the label setting"
+
+    n_modes = 180
+    crowded_modes = replace(modes, freqs=np.linspace(1180, 1220, n_modes), ir_km_mol=np.full(n_modes, 10.))
+    dense = replace(result, modes=crowded_modes, ted=np.repeat(ted[3:4], n_modes, axis=0),
+                    subsystem_ted=np.full(n_modes, 24.))
+    view.strong_labels.setChecked(True)
+    slider.setValue(10)
+    view.set_result(dense)
+    view.canvas.draw()
+    assert 0 < len(labels()) < n_modes / 2, "Strong labels did not reduce annotation crowding in a dense spectrum"
+    check_sticks(n_modes)
+
+    view.set_peak_labels(False)
+    view.set_result(result, window.out)
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", type=Path, required=True)
@@ -21,6 +235,8 @@ def main():
     ap.add_argument("--coords", type=Path)
     ap.add_argument("--subsystem")
     ap.add_argument("--expected-modes", type=int)
+    ap.add_argument("--check-mode-sorting", action="store_true")
+    ap.add_argument("--check-spectrum-view", action="store_true")
     ap.add_argument("--screenshot", type=Path)
     ap.add_argument("--screenshot-tab", type=int, default=0, choices=range(4), help="tab captured after all tabs are checked")
     ap.add_argument("--timeout", type=int, default=120, help="seconds")
@@ -86,6 +302,11 @@ def main():
                 window.tabs.setCurrentIndex(1)
                 window.table.selectRow(0)
                 app.processEvents()
+            if args.check_mode_sorting:
+                check_mode_sorting(window)
+            if args.check_spectrum_view:
+                check_spectrum_view(window, args.outdir)
+                check_spectrum_labels(window, args.outdir)
             for name in ("modes.csv", "ted_subsystem.csv", "manifest.json", "report.html"):
                 assert (Path(window.out) / name).is_file(), name
             if args.screenshot:
