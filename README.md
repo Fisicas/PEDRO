@@ -13,7 +13,7 @@ Hessian and describes the target molecule in bond stretches, bends, torsions and
 the full model's coupling to its environment. Potential- and total-energy distributions (PED and TED), isolated
 molecule comparisons and optional Gaussian GVPT2 analysis are also available.
 
-**Beta 0.2.0b1.** The main workflow is harmonic embedded-molecule assignment. Inspect the selected subsystem,
+**Beta 0.2.0b2.** The main workflow is harmonic embedded-molecule assignment. Inspect the selected subsystem,
 coordinate set and numerical checks before interpreting a band. See the [ONIOM workflow](docs/oniom_workflow.md)
 and [release checklist](docs/RELEASE_CHECKLIST.md).
 
@@ -83,10 +83,10 @@ From a downloaded or cloned checkout, run this in the folder containing `pyproje
 python -m pip install ".[gui]"
 ```
 
-Once the beta tag is published on GitHub, install that specific release with:
+To install this tagged beta directly:
 
 ```bash
-python -m pip install "pedro-ped[gui] @ git+https://github.com/Fisicas/PEDRO@v0.2.0b1"
+python -m pip install "pedro-ped[gui] @ git+https://github.com/Fisicas/PEDRO@v0.2.0b2"
 ```
 
 Requires Python ≥ 3.11, NumPy and SciPy. The GUI adds PySide6 and Matplotlib. For the CLI/Python API alone, use
@@ -256,13 +256,15 @@ The papers and programs PEDRO's methods, validation and comparisons rely on, eac
 
 Citation metadata is in [`CITATION.cff`](CITATION.cff); GitHub shows it as *Cite this repository*.
 
+For 0.2.0b2, cite the [GitHub release](https://github.com/Fisicas/PEDRO/releases/tag/v0.2.0b2)
+and record the Git revision and analysis options. The first public beta is archived on Zenodo.
+
 > M. R. Nelson, *PEDRO: potential and total energy distributions from Cartesian Hessians, including molecules
 > embedded in large QM/MM models* (version 0.2.0b1, 2026), Zenodo.
 > [https://doi.org/10.5281/zenodo.24213384](https://doi.org/10.5281/zenodo.24213384)
 
 If you compare with VEDA, please also cite M. H. Jamróz, *Spectrochim. Acta A* **114**, 220–230 (2013).
 
-For reproducible work, cite the **specific software version DOI** above and record your analysis options.
 The badge at the top identifies [all PEDRO versions](https://doi.org/10.5281/zenodo.24213383).
 The owned 614-atom ONIOM benchmark is a separate dataset:
 [https://doi.org/10.5281/zenodo.24213306](https://doi.org/10.5281/zenodo.24213306) (CC BY 4.0; included scripts MIT).
