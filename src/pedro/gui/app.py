@@ -23,7 +23,9 @@ from .. import __version__  # noqa: E402
 from ..io import SUPPORTED  # noqa: E402
 from ..pipeline import Options, analyze  # noqa: E402
 from ..report import environment_identity_check, reconstruction_check  # noqa: E402
+from .mode_inspector import ModeInspector, ModeModel  # noqa: E402
 from .spectrum import SpectrumView  # noqa: E402
+from .vibrations import VibrationView  # noqa: E402
 from .windows_identity import app_icon, set_process_identity  # noqa: E402
 
 ACCENT = "#0f6e74"
@@ -110,54 +112,6 @@ class Plot(FigureCanvasQTAgg):
         super().__init__(self.fig)
 
 
-class ModeModel(QtCore.QAbstractTableModel):
-    HEAD = ["#", "cm⁻¹", "scaled", "IR", "S-TED %", "S-amp %", "Description (TED %)"]
-    FORMATS = ("d", ".2f", ".2f", ".1f", ".0f", ".0f", "s")
-    SORT_ROLE = Qt.UserRole + 1
-
-    def __init__(self):
-        super().__init__()
-        self.rows, self.columns = [], ()
-
-    def set(self, res, rows):
-        self.beginResetModel()
-        self.rows = list(rows)
-        self.columns = (range(1, res.modes.n + 1), res.modes.freqs, res.scaled, res.modes.ir_km_mol,
-                        res.subsystem_ted, res.subsystem_amplitude, res.descriptions)
-        self.endResetModel()
-
-    def rowCount(self, parent=QtCore.QModelIndex()):
-        return len(self.rows)
-
-    def columnCount(self, parent=QtCore.QModelIndex()):
-        return len(self.HEAD)
-
-    def headerData(self, s, o, role=Qt.DisplayRole):
-        if o == Qt.Horizontal and 0 <= s < len(self.HEAD):
-            if role == Qt.DisplayRole:
-                return self.HEAD[s]
-            if role == Qt.InitialSortOrderRole:
-                return Qt.DescendingOrder
-
-    def data(self, idx, role=Qt.DisplayRole):
-        if not idx.isValid():
-            return None
-        k = self.rows[idx.row()]
-        c = idx.column()
-        if role in (Qt.DisplayRole, self.SORT_ROLE):
-            column = self.columns[c]
-            if column is None:
-                return "" if role == Qt.DisplayRole else None
-            value = column[k]
-            if role == Qt.DisplayRole:
-                return format(value, self.FORMATS[c])
-            return value.item() if isinstance(value, np.generic) else value
-        if role == Qt.ForegroundRole and self.columns[1][k] < 0:
-            return QtGui.QColor("#a33")
-        if role == Qt.TextAlignmentRole and c < 6:
-            return int(Qt.AlignRight | Qt.AlignVCenter)
-
-
 # ----------------------------------------------------------------------------- main window
 class Main(QtWidgets.QMainWindow):
     def __init__(self):
@@ -168,9 +122,11 @@ class Main(QtWidgets.QMainWindow):
         self.res = None
         self.out = None
         self.thread = None
+        self._mode_index = None
+        self._detail_mode = None
 
-        left = QtWidgets.QWidget()
-        lv = QtWidgets.QVBoxLayout(left)
+        self.sidebar = QtWidgets.QWidget()
+        lv = QtWidgets.QVBoxLayout(self.sidebar)
         self.drop = DropZone()
         self.drop.fileDropped.connect(self.start)
         lv.addWidget(self.drop)
@@ -189,27 +145,51 @@ class Main(QtWidgets.QMainWindow):
         hb.addWidget(self.open_btn)
         hb.addWidget(self.report_btn)
         lv.addLayout(hb)
-        left.setMaximumWidth(430)
+        self.sidebar.setMaximumWidth(430)
 
         self.tabs = QtWidgets.QTabWidget()
         self.summary = QtWidgets.QTextBrowser()
         self.summary.setOpenExternalLinks(True)
         self.summary.setHtml(self._welcome())
         self.tabs.addTab(self.summary, "Summary")
-        self.tabs.addTab(self._modes_tab(), "Modes")
+        self.modes_page = self._modes_tab()
+        self.tabs.addTab(self.modes_page, "Modes")
         self.spec = SpectrumView()
-        self.spec.modePicked.connect(self._picked)
-        self.tabs.addTab(self.spec, "Spectrum")
-        self.tabs.addTab(self._anh_tab(), "Resonances && overtones")
+        self.spec.modePicked.connect(self._select_mode)
+        self.spec.mode_step_requested.connect(self._step_spectrum_mode)
+        self.spectrum_modes = ModeInspector()
+        self.spectrum_modes.modePicked.connect(lambda k: self._select_mode(k, reveal_spectrum=True))
+        self.spectrum_page = self._inspected_page(self.spec, self.spectrum_modes)
+        self.tabs.addTab(self.spectrum_page, "Spectrum")
+        self.resonances_page = self._anh_tab()
+        self.tabs.addTab(self.resonances_page, "Resonances && overtones")
+        self.vibrations = VibrationView()
+        self.vibrations.modePicked.connect(self._select_mode)
+        self.vibrations.full_view_changed.connect(self._update_sidebar)
+        self.vibration_modes = ModeInspector()
+        self.vibration_modes.modePicked.connect(self._select_mode)
+        self.vibrations_page = self._inspected_page(self.vibrations, self.vibration_modes)
+        self.tabs.addTab(self.vibrations_page, "Vibrations")
+        self.tabs.currentChanged.connect(self._tab_changed)
 
         split = QtWidgets.QSplitter()
-        split.addWidget(left)
+        split.addWidget(self.sidebar)
         split.addWidget(self.tabs)
         split.setStretchFactor(1, 1)
         self.setCentralWidget(split)
         self.statusBar().showMessage("Ready. Drop a file to start.")
 
     # ---------------------------------------------------------------- panels
+    def _inspected_page(self, content, inspector):
+        split = QtWidgets.QSplitter(Qt.Horizontal)
+        split.addWidget(content)
+        split.addWidget(inspector)
+        split.setStretchFactor(0, 1)
+        split.setStretchFactor(1, 0)
+        split.setChildrenCollapsible(False)
+        split.setSizes([720, 310])
+        return split
+
     def _options(self):
         box = QtWidgets.QGroupBox("Options (defaults work for most jobs)")
         f = QtWidgets.QFormLayout(box)
@@ -268,6 +248,9 @@ class Main(QtWidgets.QMainWindow):
         for s in (self.wmin, self.wmax):
             s.valueChanged.connect(self._fill_modes)
         bar.addWidget(self.only_s)
+        self.animate_btn = QtWidgets.QPushButton("View vibration", enabled=False)
+        self.animate_btn.clicked.connect(lambda: self.tabs.setCurrentWidget(self.vibrations_page))
+        bar.addWidget(self.animate_btn)
         bar.addStretch()
         bar.addWidget(QtWidgets.QLabel("Scaled window"))
         bar.addWidget(self.wmin)
@@ -288,7 +271,7 @@ class Main(QtWidgets.QMainWindow):
         self.table.setSortingEnabled(True)
         self.table.verticalHeader().setVisible(False)
         self.table.setAlternatingRowColors(True)
-        self.table.selectionModel().currentRowChanged.connect(self._show_mode)
+        self.table.selectionModel().currentRowChanged.connect(self._table_mode_changed)
         split.addWidget(self.table)
         self.detail = Plot(3.2)
         split.addWidget(self.detail)
@@ -501,14 +484,21 @@ class Main(QtWidgets.QMainWindow):
 
     def done(self, res, out):
         self.res, self.out = res, str(out)
+        self._mode_index = self._detail_mode = None
+        self.detail.fig.clear()
+        self.animate_btn.setEnabled(False)
         self.drop.label.setText(f"{Path(res.job.source).name} — done. Drop another file to start again.")
         self.open_btn.setEnabled(True)
         self.report_btn.setEnabled(True)
         self.statusBar().showMessage(f"Done in {res.timings['total_s']:.1f} s · results in {out}")
-        self.only_s.setChecked(res.basis.case != "isolated")
+        with QtCore.QSignalBlocker(self.only_s):
+            self.only_s.setChecked(res.basis.case != "isolated")
         self.summary.setHtml(self._summary_html(res, out))
-        self._fill_modes()
         self.spec.set_result(res, out)
+        self.vibrations.set_result(res)
+        self.spectrum_modes.set_result(res)
+        self.vibration_modes.set_result(res)
+        self._fill_modes()
         self._fill_anh()
         self.tabs.setCurrentIndex(0)
 
@@ -580,7 +570,7 @@ class Main(QtWidgets.QMainWindow):
                 "<i>Subsystem atoms</i> and drop the file again.</p><table cellpadding='3'><tr><th>atoms</th>"
                 f"<th>formula</th><th>atom numbers</th><th>type</th></tr>{rows}</table>")
 
-    def _fill_modes(self):
+    def _fill_modes(self, *_):
         r = self.res
         if r is None:
             return
@@ -589,17 +579,68 @@ class Main(QtWidgets.QMainWindow):
         if self.only_s.isChecked():
             keep &= r.subsystem_amplitude >= 20
         rows = np.where(keep)[0][::-1]
-        self.model.set(r, rows)
+        with QtCore.QSignalBlocker(self.table.selectionModel()):
+            self.model.set(r, rows)
         self.table.resizeColumnsToContents()
-        if len(rows):
-            self.table.selectRow(0)
+        if self._mode_index in self.model.rows:
+            self._select_mode(self._mode_index)
+        elif len(rows):
+            first = self.sorted_modes.mapToSource(self.sorted_modes.index(0, 0))
+            self._select_mode(int(self.model.rows[first.row()]))
+        elif self._mode_index is None and r.modes.n:
+            self._select_mode(r.modes.n - 1)
 
-    def _show_mode(self, current):
-        r = self.res
-        source_index = self.sorted_modes.mapToSource(current)
-        if r is None or not source_index.isValid():
+    def _table_mode_changed(self, current):
+        source = self.sorted_modes.mapToSource(current)
+        if source.isValid():
+            self._select_mode(int(self.model.rows[source.row()]))
+
+    def _select_mode(self, k, *, reveal_spectrum=False):
+        if self.res is None or not 0 <= k < self.res.modes.n:
             return
-        k = self.model.rows[source_index.row()]
+        self._mode_index = k
+        self.spec.set_selected_mode(k, reveal=reveal_spectrum)
+        self.vibrations.set_mode(k)
+        self.spectrum_modes.set_mode(k)
+        self.vibration_modes.set_mode(k)
+        self.animate_btn.setEnabled(True)
+        with QtCore.QSignalBlocker(self.table.selectionModel()):
+            if k in self.model.rows:
+                source = self.model.index(self.model.rows.index(k), 0)
+                row = self.sorted_modes.mapFromSource(source).row()
+                if self.table.currentIndex().row() != row or not self.table.selectionModel().hasSelection():
+                    self.table.selectRow(row)
+            else:
+                self.table.selectionModel().clear()
+        if self.tabs.currentWidget() is self.modes_page:
+            self._render_mode()
+
+    def _step_spectrum_mode(self, step):
+        indices = tuple(self.spec.mode_indices)
+        if self._mode_index in indices:
+            pos = indices.index(self._mode_index) + step
+        else:
+            pos = 0 if step > 0 else len(indices) - 1
+        if 0 <= pos < len(indices):
+            self._select_mode(int(indices[pos]), reveal_spectrum=True)
+
+    def _update_sidebar(self):
+        full = self.tabs.currentWidget() is self.vibrations_page and self.vibrations.full_view.isChecked()
+        self.sidebar.setVisible(not full)
+
+    def _tab_changed(self):
+        self._update_sidebar()
+        if self.tabs.currentWidget() is self.modes_page:
+            self._render_mode()
+        elif self.tabs.currentWidget() is self.spectrum_page:
+            self.spec.canvas.setFocus()
+
+    def _render_mode(self):
+        r = self.res
+        k = self._mode_index
+        if r is None or k is None or self._detail_mode == k:
+            return
+        self._detail_mode = k
         fig = self.detail.fig
         fig.clear()
         ax1, ax2 = fig.subplots(1, 2, gridspec_kw={"width_ratios": [3, 2]})
@@ -618,18 +659,6 @@ class Main(QtWidgets.QMainWindow):
         ax2.axvline(0, color="k", lw=0.5)
         ax2.set_xlabel("group total %")
         self.detail.draw_idle()
-
-    def _picked(self, k):
-        if self.res is None:
-            return
-        self.only_s.setChecked(False)
-        self.wmin.setValue(-5000)
-        self.wmax.setValue(5000)
-        if k in self.model.rows:
-            source_index = self.model.index(self.model.rows.index(k), 0)
-            sorted_index = self.sorted_modes.mapFromSource(source_index)
-            self.tabs.setCurrentIndex(1)
-            self.table.selectRow(sorted_index.row())
 
 
 def main(argv=None):

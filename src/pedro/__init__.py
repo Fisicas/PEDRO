@@ -8,7 +8,7 @@ Harmonic potential- and total-energy distributions (PED/TED) from Cartesian Hess
     res.write()                                     # new results folder next to the input
 """
 
-__version__ = "0.2.0b2"
+__version__ = "0.2.0b3"
 
 from .io import load  # noqa: E402
 from .pipeline import Options, analyze  # noqa: E402

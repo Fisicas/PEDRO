@@ -33,7 +33,7 @@ guarantee identical results across different numerical libraries or coordinate c
 For manual source installs, use `python -m pip install ".[gui]"` in the checkout. For a particular public tag:
 
 ```powershell
-python -m pip install --upgrade "pedro-ped[gui] @ git+https://github.com/Fisicas/PEDRO@v0.2.0b2"
+python -m pip install --upgrade "pedro-ped[gui] @ git+https://github.com/Fisicas/PEDRO@v0.2.0b3"
 ```
 
 On minimal Ubuntu/Debian systems, the Qt GUI also needs native EGL/OpenGL runtime libraries:

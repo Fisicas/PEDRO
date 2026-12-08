@@ -64,6 +64,7 @@ def check_mode_sorting(window):
 
 def check_spectrum_view(window, export_dir):
     import math
+    import numpy as np
     from PySide6 import QtCore, QtGui, QtTest
 
     window.tabs.setCurrentIndex(2)
@@ -127,7 +128,7 @@ def check_spectrum_view(window, export_dir):
     start = highest.toPoint()
     end = start + QtCore.QPoint(35, 30)
     QtTest.QTest.mousePress(canvas, QtCore.Qt.LeftButton, pos=start)
-    assert window.tabs.currentIndex() == 2, "A marker press opened Modes before a drag could start"
+    assert window.tabs.currentWidget() is window.spectrum_page, "A marker press interrupted the Spectrum view"
     move = QtGui.QMouseEvent(QtCore.QEvent.MouseMove, QtCore.QPointF(end),
                              QtCore.QPointF(canvas.mapToGlobal(end)), QtCore.Qt.NoButton,
                              QtCore.Qt.LeftButton, QtCore.Qt.NoModifier)
@@ -138,7 +139,7 @@ def check_spectrum_view(window, export_dir):
     assert panned_x[0] > full_x[0] and panned_y[0] > full_y[0], "Dragging a peak marker did not pan both axes"
     assert math.isclose(panned_x[0] - panned_x[1], full_x[0] - full_x[1]), "Pan changed the descending X span"
     assert math.isclose(panned_y[1] - panned_y[0], full_y[1] - full_y[0]), "Pan changed the Y span"
-    assert window.tabs.currentIndex() == 2, "Dragging a peak marker opened the Modes tab"
+    assert window.tabs.currentWidget() is window.spectrum_page, "Dragging a peak marker changed tabs"
 
     view.fit_xy()
     assert all(math.isclose(a, b) for a, b in zip(ax.get_xlim(), full_x)), "Fit X/Y did not restore X"
@@ -147,8 +148,24 @@ def check_spectrum_view(window, export_dir):
     highest = point_at(window.res.scaled[-1], window.res.modes.ir_km_mol[-1])
     QtTest.QTest.mouseClick(canvas, QtCore.Qt.LeftButton, pos=highest.toPoint())
     QtCore.QCoreApplication.processEvents()
-    assert window.tabs.currentIndex() == 1, "Spectrum marker did not open the Modes tab"
-    assert window.table.currentIndex().siblingAtColumn(0).data() == str(window.res.modes.n)
+    inspector = window.spectrum_modes
+    assert window.tabs.currentWidget() is window.spectrum_page, "Spectrum marker changed tabs"
+    assert inspector.table.currentIndex().siblingAtColumn(0).data() == str(window.res.modes.n)
+
+    # Click the flank of an isolated broadened band, well away from its stick.
+    center = float(window.res.scaled[-1])
+    ax.set_xlim(center + 24, center - 24)
+    canvas.draw()
+    flank = center + 2 * view.hwhm.value()
+    curve_x, curve_y = view._curve.get_data()
+    view.modePicked.emit(0)
+    assert inspector.mode_index == 0
+    QtTest.QTest.mouseClick(canvas, QtCore.Qt.LeftButton,
+                           pos=point_at(flank, np.interp(flank, curve_x, curve_y)).toPoint())
+    assert window.tabs.currentWidget() is window.spectrum_page, "Spectrum curve changed tabs"
+    assert inspector.mode_index == window.res.modes.n - 1, "Spectrum curve selected the wrong mode"
+    assert inspector.detail_model.rowCount() == window.res.basis.n_internal
+    view.fit_xy()
     view.strong_labels.setChecked(True)
 
 
@@ -227,6 +244,84 @@ def check_spectrum_labels(window, export_dir):
     view.set_result(result, window.out)
 
 
+def check_vibration_navigation(window):
+    import numpy as np
+    from PySide6 import QtCore, QtTest
+
+    tabs = window.tabs
+    spectrum = window.spec
+    vibrations = window.vibrations
+
+    def shown_mode(table):
+        return table.currentIndex().siblingAtColumn(0).data()
+
+    tabs.setCurrentWidget(window.spectrum_page)
+    spectrum.modePicked.emit(1)
+    assert tabs.currentWidget() is window.spectrum_page
+    assert shown_mode(window.spectrum_modes.table) == "2" and vibrations.mode_index == 1
+
+    inspector = window.spectrum_modes
+    target = inspector.sorted_modes.mapFromSource(inspector.model.index(2, 0))
+    inspector.table.scrollTo(target)
+    QtCore.QCoreApplication.processEvents()
+    QtTest.QTest.mouseClick(inspector.table.viewport(), QtCore.Qt.LeftButton,
+                           pos=inspector.table.visualRect(target).center())
+    assert tabs.currentWidget() is window.spectrum_page and vibrations.mode_index == 2
+
+    QtTest.QTest.keyClick(spectrum.canvas, QtCore.Qt.Key_Right)
+    QtTest.QTest.keyClick(spectrum.canvas, QtCore.Qt.Key_Right)
+    assert tabs.currentWidget() is window.spectrum_page and vibrations.mode_index == 0
+    QtTest.QTest.keyClick(spectrum.canvas, QtCore.Qt.Key_Left)
+    assert tabs.currentWidget() is window.spectrum_page and vibrations.mode_index == 1
+
+    tabs.setCurrentWidget(window.modes_page)
+    QtTest.QTest.mouseClick(window.animate_btn, QtCore.Qt.LeftButton)
+    assert tabs.currentWidget() is window.vibrations_page and vibrations.mode_index == 1
+    assert shown_mode(window.vibration_modes.table) == "2"
+    QtTest.QTest.keyClick(vibrations.viewport, QtCore.Qt.Key_Right)
+    assert vibrations.mode_index == 2 and shown_mode(window.vibration_modes.table) == "3"
+    assert shown_mode(window.spectrum_modes.table) == "3"
+
+    expected = window.res.ted[2, :window.res.basis.n_internal]
+    strongest = int(np.argmax(np.abs(expected)))
+    for panel in (window.spectrum_modes, window.vibration_modes):
+        assert panel.detail_model.index(0, 0).data() == window.res.basis.labels[strongest]
+        assert panel.detail_model.index(0, 1).data() == f"{expected[strongest]:.2f}"
+
+    QtTest.QTest.mouseClick(vibrations.full_view, QtCore.Qt.LeftButton)
+    assert window.sidebar.isHidden()
+    tabs.setCurrentWidget(window.modes_page)
+    assert window.sidebar.isVisible()
+    assert shown_mode(window.table) == "3" and window.detail.fig.axes[0].get_title().startswith("Mode 3:")
+    tabs.setCurrentWidget(window.vibrations_page)
+    assert window.sidebar.isHidden()
+    QtTest.QTest.mouseClick(vibrations.full_view, QtCore.Qt.LeftButton)
+    assert window.sidebar.isVisible()
+
+    assert vibrations._timer.isActive(), "Visible vibration did not start playback"
+    # The inspector is already running in a timer callback. Deliver a frame directly here.
+    QtTest.QTest.qSleep(vibrations._timer.interval())
+    vibrations._timer.timeout.emit()
+    assert abs(vibrations.viewport.phase) > 0.0, "Animation phase did not advance"
+    QtTest.QTest.keyClick(vibrations.viewport, QtCore.Qt.Key_Space)
+    assert not vibrations._timer.isActive(), "Space did not pause vibration playback"
+
+    # Compare a turning point to the analyzed Cartesian column on every atom.
+    data = vibrations.data
+    vector = window.res.modes.Lx[:, vibrations.mode_index].reshape(-1, 3)
+    amplitude = vibrations.amplitude.value()
+    delta = vector * (amplitude / np.linalg.norm(vector, axis=1).max())
+    vibrations.viewport.phase = 1.0
+    np.testing.assert_allclose(vibrations.viewport._positions(), data.xyz_angstrom + delta, atol=1e-12)
+    np.testing.assert_array_equal(vibrations.viewport._positions()[~data.mobile_mask],
+                                  data.xyz_angstrom[~data.mobile_mask])
+
+    QtTest.QTest.keyClick(vibrations.viewport, QtCore.Qt.Key_Space)
+    assert vibrations._timer.isActive(), "Space did not resume vibration playback"
+    tabs.setCurrentWidget(window.modes_page)
+    assert not vibrations._timer.isActive(), "Playback did not stop after leaving Vibrations"
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", type=Path, required=True)
@@ -237,8 +332,9 @@ def main():
     ap.add_argument("--expected-modes", type=int)
     ap.add_argument("--check-mode-sorting", action="store_true")
     ap.add_argument("--check-spectrum-view", action="store_true")
+    ap.add_argument("--check-vibration-navigation", action="store_true")
     ap.add_argument("--screenshot", type=Path)
-    ap.add_argument("--screenshot-tab", type=int, default=0, choices=range(4), help="tab captured after all tabs are checked")
+    ap.add_argument("--screenshot-tab", type=int, default=0, choices=range(5), help="tab captured after all tabs are checked")
     ap.add_argument("--timeout", type=int, default=120, help="seconds")
     args = ap.parse_args()
     args.outdir.mkdir(parents=True, exist_ok=False)
@@ -307,6 +403,8 @@ def main():
             if args.check_spectrum_view:
                 check_spectrum_view(window, args.outdir)
                 check_spectrum_labels(window, args.outdir)
+            if args.check_vibration_navigation:
+                check_vibration_navigation(window)
             for name in ("modes.csv", "ted_subsystem.csv", "manifest.json", "report.html"):
                 assert (Path(window.out) / name).is_file(), name
             if args.screenshot:

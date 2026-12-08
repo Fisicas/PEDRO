@@ -12,8 +12,8 @@ import pytest
 @pytest.mark.skipif(importlib.util.find_spec("PySide6") is None or importlib.util.find_spec("matplotlib") is None,
                     reason="GUI extras not installed")
 @pytest.mark.parametrize("input_path,case,n_modes,extra_args", [
-    ("examples/acetone_2h2o_b3lyp_orca.hess", "P", 30, ["--check-mode-sorting"]),
-    ("tests/data/linear/co2.hess", "auto", 4, ["--check-spectrum-view"]),
+    ("examples/acetone_2h2o_b3lyp_orca.hess", "P", 30, ["--check-mode-sorting", "--check-vibration-navigation"]),
+    ("tests/data/linear/co2.hess", "auto", 4, ["--check-spectrum-view", "--check-vibration-navigation"]),
 ], ids=["embedded-partition", "linear-co2"])
 def test_installed_gui_analysis(tmp_path, input_path, case, n_modes, extra_args):
     root = Path(__file__).resolve().parents[1]

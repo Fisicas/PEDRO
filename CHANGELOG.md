@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.2.0b3 (7 December 2026)
+
+- Show the harmonic mode table and signed coordinate contributions beside Spectrum and Vibrations.
+  Select a stick, circle or broadened band without leaving Spectrum.
+- Add 4 cm⁻¹ FWHM Lorentzian broadening by default, plus arrow-key navigation and rectangular zoom.
+- Animate the full calculation geometry with ONIOM layer controls and optional brief, pulsing or static bond highlights.
+
 ## 0.2.0b2 (7 December 2026)
 
 - Analyze linear molecules natively with two transverse bends at near-linear bond angles. Keep the number of

@@ -32,7 +32,7 @@ def verify_controls():
     QtGui.QFontDatabase.addApplicationFont(str(font))
     app.setFont(QtGui.QFont("DejaVu Sans", 9))
     window = Main()
-    window.tabs.setCurrentIndex(window.tabs.count() - 1)
+    window.tabs.setCurrentWidget(window.resonances_page)
     window.show()
     app.processEvents()
     assert window.harmonic_controls.isHidden() and window.anh_controls.isHidden()
